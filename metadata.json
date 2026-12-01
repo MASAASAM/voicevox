@@ -1,0 +1,6 @@
+{
+  "name": "VOICEVOX Studio",
+  "description": "ローカルのVOICEVOX Engineと連携し、話者・スタイルの選択と複数行テキストからの一括音声作成・保存を行うWebアプリケーション。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
