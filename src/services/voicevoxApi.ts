@@ -256,6 +256,107 @@ export async function fetchSpeakers(
   }
 }
 
+export interface PrioritySpeakerRule {
+  name: string;
+  style?: string;
+}
+
+function normalizeSpeakerName(name: string): string {
+  return name.normalize('NFKC').trim().toLowerCase();
+}
+
+export async function fetchPrioritySpeakers(
+  signal?: AbortSignal
+): Promise<PrioritySpeakerRule[]> {
+  try {
+    const res = await fetch('/priority-speakers.json', {
+      cache: 'no-store',
+      signal,
+    });
+    if (!res.ok) return [];
+    const data: unknown = await res.json();
+
+    const rawList = Array.isArray(data)
+      ? data
+      : data &&
+          typeof data === 'object' &&
+          Array.isArray((data as { prioritySpeakers?: unknown }).prioritySpeakers)
+        ? (data as { prioritySpeakers: unknown[] }).prioritySpeakers
+        : [];
+
+    const rules: PrioritySpeakerRule[] = [];
+    for (const item of rawList) {
+      if (typeof item === 'string' && item.trim()) {
+        rules.push({ name: item.trim() });
+      } else if (
+        item &&
+        typeof item === 'object' &&
+        typeof (item as { name?: unknown }).name === 'string' &&
+        (item as { name: string }).name.trim()
+      ) {
+        const obj = item as { name: string; style?: unknown };
+        rules.push({
+          name: obj.name.trim(),
+          style:
+            typeof obj.style === 'string' && obj.style.trim()
+              ? obj.style.trim()
+              : undefined,
+        });
+      }
+    }
+    return rules;
+  } catch {
+    return [];
+  }
+}
+
+export function applySpeakerPriority(
+  speakers: Speaker[],
+  priorityRules: PrioritySpeakerRule[]
+): {
+  orderedSpeakers: Speaker[];
+  preferredStyleByUuid: Map<string, number>;
+} {
+  if (priorityRules.length === 0) {
+    return { orderedSpeakers: speakers, preferredStyleByUuid: new Map() };
+  }
+
+  const remaining = [...speakers];
+  const prioritized: Speaker[] = [];
+  const preferredStyleByUuid = new Map<string, number>();
+
+  for (const rule of priorityRules) {
+    const targetNorm = normalizeSpeakerName(rule.name);
+    let matchIndex = remaining.findIndex((s) => s.name.trim() === rule.name);
+    if (matchIndex === -1) {
+      matchIndex = remaining.findIndex(
+        (s) => normalizeSpeakerName(s.name) === targetNorm
+      );
+    }
+    if (matchIndex !== -1) {
+      const [matched] = remaining.splice(matchIndex, 1);
+      prioritized.push(matched);
+
+      if (rule.style) {
+        const styleNorm = normalizeSpeakerName(rule.style);
+        const matchedStyle = matched.styles.find(
+          (st) =>
+            st.name.trim() === rule.style ||
+            normalizeSpeakerName(st.name) === styleNorm
+        );
+        if (matchedStyle) {
+          preferredStyleByUuid.set(matched.speaker_uuid, matchedStyle.id);
+        }
+      }
+    }
+  }
+
+  return {
+    orderedSpeakers: [...prioritized, ...remaining],
+    preferredStyleByUuid,
+  };
+}
+
 export async function createAudioQuery(
   baseUrl: string,
   audioQueryPath: string,

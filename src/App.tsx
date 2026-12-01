@@ -14,9 +14,11 @@ import type {
 } from './types/voicevox';
 import {
   DEFAULT_VOICEVOX_URL,
+  applySpeakerPriority,
   buildAudioFilename,
   createAudioQuery,
   fetchAvailableApis,
+  fetchPrioritySpeakers,
   fetchSpeakers,
   mergeWavBlobs,
   normalizeBaseUrl,
@@ -130,12 +132,17 @@ export default function App() {
       setEngineVersion(discovery.engineVersion);
       setViaProxy(discovery.viaProxy);
 
-      // Step 2: After API list retrieval, access /speakers to list speakers and styles
-      const speakerList = await fetchSpeakers(
-        cleanUrl,
-        discovery.resolved.speakersPath,
-        controller.signal
-      );
+      // Step 2: After API list retrieval, access /speakers and apply priority-speakers.json order
+      const [rawSpeakerList, priorityRules] = await Promise.all([
+        fetchSpeakers(
+          cleanUrl,
+          discovery.resolved.speakersPath,
+          controller.signal
+        ),
+        fetchPrioritySpeakers(controller.signal),
+      ]);
+      const { orderedSpeakers: speakerList, preferredStyleByUuid } =
+        applySpeakerPriority(rawSpeakerList, priorityRules);
       setSpeakers(speakerList);
 
       // Initialize all 3 speaker slots (preserve valid existing selections on reconnect)
@@ -144,7 +151,6 @@ export default function App() {
           if (speakerList.length === 0) {
             return { ...slot, speakerUuid: '', styleId: null };
           }
-          // Preserve explicitly skipped slots 2/3 if already configured previously
           const existingSpeaker = speakerList.find(
             (s) => s.speaker_uuid === slot.speakerUuid
           );
@@ -157,14 +163,19 @@ export default function App() {
               speakerUuid: existingSpeaker.speaker_uuid,
               styleId: styleValid
                 ? slot.styleId
-                : (existingSpeaker.styles[0]?.id ?? null),
+                : (preferredStyleByUuid.get(existingSpeaker.speaker_uuid) ??
+                  existingSpeaker.styles[0]?.id ??
+                  null),
             };
           }
           const defaultSpeaker = speakerList[index] ?? speakerList[0];
           return {
             ...slot,
             speakerUuid: defaultSpeaker.speaker_uuid,
-            styleId: defaultSpeaker.styles[0]?.id ?? null,
+            styleId:
+              preferredStyleByUuid.get(defaultSpeaker.speaker_uuid) ??
+              defaultSpeaker.styles[0]?.id ??
+              null,
           };
         })
       );
