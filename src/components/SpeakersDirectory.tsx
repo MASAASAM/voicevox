@@ -79,7 +79,7 @@ export function SpeakersDirectory({
                 onClick={() => setTargetSlot(num)}
                 className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                   targetSlot === num
-                    ? 'bg-white text-[#111827] shadow-xs'
+                    ? 'bg-[#0F8A5F] text-white'
                     : 'text-[#6B7280] hover:text-[#111827]'
                 }`}
               >

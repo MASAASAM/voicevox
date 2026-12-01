@@ -316,6 +316,236 @@ function classifyGeminiError(err: unknown): { status: number; message: string } 
 type ImageKind = 'jpg' | 'png' | 'gif';
 type VideoResolutionPreset = 'source' | '1280x720' | '1920x1080' | '1080x1920';
 type SubtitleAlignment = 'bottom' | 'middle' | 'top';
+type VideoCodecOption =
+  | 'libx264'
+  | 'libx265'
+  | 'h264_nvenc'
+  | 'h264_qsv'
+  | 'h264_amf'
+  | 'h264_videotoolbox';
+type VideoPresetOption =
+  | 'ultrafast'
+  | 'superfast'
+  | 'veryfast'
+  | 'fast'
+  | 'medium'
+  | 'slow';
+type VideoFpsOption = 'auto' | '5' | '15' | '24' | '30' | '60';
+type AudioBitrateOption = '96k' | '128k' | '192k' | '256k' | '320k';
+type VideoTuneOption = 'stillimage' | 'none' | 'animation' | 'film';
+type SubtitleFontOption =
+  | 'auto'
+  | 'Unifont-JP'
+  | 'Yu Gothic'
+  | 'Meiryo'
+  | 'MS Gothic'
+  | 'Hiragino Sans'
+  | 'Noto Sans CJK JP';
+
+const ALLOWED_VIDEO_CODECS: readonly VideoCodecOption[] = [
+  'libx264',
+  'libx265',
+  'h264_nvenc',
+  'h264_qsv',
+  'h264_amf',
+  'h264_videotoolbox',
+];
+
+const ALLOWED_VIDEO_PRESETS: readonly VideoPresetOption[] = [
+  'ultrafast',
+  'superfast',
+  'veryfast',
+  'fast',
+  'medium',
+  'slow',
+];
+
+const ALLOWED_VIDEO_FPS: readonly VideoFpsOption[] = [
+  'auto',
+  '5',
+  '15',
+  '24',
+  '30',
+  '60',
+];
+
+const ALLOWED_AUDIO_BITRATES: readonly AudioBitrateOption[] = [
+  '96k',
+  '128k',
+  '192k',
+  '256k',
+  '320k',
+];
+
+const ALLOWED_VIDEO_TUNES: readonly VideoTuneOption[] = [
+  'stillimage',
+  'none',
+  'animation',
+  'film',
+];
+
+const ALLOWED_SUBTITLE_FONTS: readonly SubtitleFontOption[] = [
+  'auto',
+  'Unifont-JP',
+  'Yu Gothic',
+  'Meiryo',
+  'MS Gothic',
+  'Hiragino Sans',
+  'Noto Sans CJK JP',
+];
+
+function getFfmpegBin(): string {
+  const configured = process.env.FFMPEG_PATH?.trim();
+  return configured || 'ffmpeg';
+}
+
+function getFfprobeBin(): string {
+  const configured = process.env.FFPROBE_PATH?.trim();
+  return configured || 'ffprobe';
+}
+
+interface FfmpegCapabilities {
+  available: boolean;
+  command: string;
+  version: string | null;
+  encoders: VideoCodecOption[];
+  hasSubtitlesFilter: boolean;
+}
+
+let cachedFfmpegCaps: { caps: FfmpegCapabilities; checkedAt: number } | null = null;
+
+async function detectFfmpegCapabilities(forceRefresh = false): Promise<FfmpegCapabilities> {
+  const now = Date.now();
+  if (!forceRefresh && cachedFfmpegCaps && now - cachedFfmpegCaps.checkedAt < 30000) {
+    return cachedFfmpegCaps.caps;
+  }
+
+  const bin = getFfmpegBin();
+  try {
+    const { stdout: versionOut } = await runProcess(bin, ['-version'], {
+      cwd: os.tmpdir(),
+      timeoutMs: 8000,
+    });
+    const firstLine = versionOut.split('\n')[0]?.trim() ?? '';
+    const versionMatch = firstLine.match(/ffmpeg\s+version\s+([^\s]+)/i);
+    const version = versionMatch ? versionMatch[1] : firstLine.slice(0, 48) || null;
+
+    const [encodersRes, filtersRes] = await Promise.all([
+      runProcess(bin, ['-hide_banner', '-encoders'], {
+        cwd: os.tmpdir(),
+        timeoutMs: 8000,
+      }).catch(() => ({ stdout: '', stderr: '' })),
+      runProcess(bin, ['-hide_banner', '-filters'], {
+        cwd: os.tmpdir(),
+        timeoutMs: 8000,
+      }).catch(() => ({ stdout: '', stderr: '' })),
+    ]);
+
+    const detectedEncoderNames = new Set<string>();
+    for (const line of encodersRes.stdout.split('\n')) {
+      const m = line.match(/^\s*[A-Z.]{6}\s+([a-z0-9_]+)\b/i);
+      if (m?.[1]) {
+        detectedEncoderNames.add(m[1].toLowerCase());
+      }
+    }
+
+    const encoders = ALLOWED_VIDEO_CODECS.filter((codec) =>
+      detectedEncoderNames.has(codec)
+    );
+    const hasSubtitlesFilter = /\bsubtitles\b/i.test(filtersRes.stdout);
+
+    const caps: FfmpegCapabilities = {
+      available: true,
+      command: bin,
+      version,
+      encoders: encoders.length > 0 ? encoders : ['libx264'],
+      hasSubtitlesFilter,
+    };
+    cachedFfmpegCaps = { caps, checkedAt: now };
+    return caps;
+  } catch {
+    const caps: FfmpegCapabilities = {
+      available: false,
+      command: bin,
+      version: null,
+      encoders: [],
+      hasSubtitlesFilter: false,
+    };
+    cachedFfmpegCaps = { caps, checkedAt: now };
+    return caps;
+  }
+}
+
+function buildVideoCodecArgs(
+  codec: VideoCodecOption,
+  preset: VideoPresetOption,
+  crf: number,
+  tune: VideoTuneOption,
+  isAnimated: boolean
+): string[] {
+  const args: string[] = ['-c:v', codec];
+
+  if (codec === 'libx264') {
+    args.push('-preset', preset, '-crf', String(crf));
+    if (tune !== 'none') {
+      if (!(tune === 'stillimage' && isAnimated)) {
+        args.push('-tune', tune);
+      }
+    }
+    return args;
+  }
+
+  if (codec === 'libx265') {
+    args.push('-preset', preset, '-crf', String(crf), '-tag:v', 'hvc1');
+    if (tune === 'animation') {
+      args.push('-tune', 'animation');
+    }
+    return args;
+  }
+
+  if (codec === 'h264_nvenc') {
+    const nvencPresetMap: Record<VideoPresetOption, string> = {
+      ultrafast: 'p1',
+      superfast: 'p2',
+      veryfast: 'p3',
+      fast: 'p4',
+      medium: 'p5',
+      slow: 'p6',
+    };
+    args.push('-preset', nvencPresetMap[preset], '-rc', 'vbr', '-cq', String(crf), '-b:v', '0');
+    return args;
+  }
+
+  if (codec === 'h264_qsv') {
+    const qsvPresetMap: Record<VideoPresetOption, string> = {
+      ultrafast: 'veryfast',
+      superfast: 'veryfast',
+      veryfast: 'veryfast',
+      fast: 'fast',
+      medium: 'medium',
+      slow: 'slow',
+    };
+    args.push('-preset', qsvPresetMap[preset], '-global_quality', String(crf));
+    return args;
+  }
+
+  if (codec === 'h264_amf') {
+    const amfQuality =
+      preset === 'ultrafast' || preset === 'superfast' || preset === 'veryfast'
+        ? 'speed'
+        : preset === 'slow'
+          ? 'quality'
+          : 'balanced';
+    args.push('-quality', amfQuality, '-rc', 'cqp', '-qp_i', String(crf), '-qp_p', String(crf));
+    return args;
+  }
+
+  // h264_videotoolbox (macOS)
+  // VideoToolbox -q:v scale is 1..100 (higher = better quality); map CRF 15..35 -> 85..40
+  const vtQuality = Math.min(95, Math.max(30, Math.round(115 - crf * 2.1)));
+  args.push('-q:v', String(vtQuality));
+  return args;
+}
 
 function detectImageKind(buffer: Buffer): ImageKind | null {
   if (buffer.length < 6) return null;
@@ -358,12 +588,18 @@ function decodeSrtBuffer(buffer: Buffer): string {
 function runProcess(
   command: string,
   args: string[],
-  options: { cwd: string; timeoutMs: number; signal?: AbortSignal }
+  options: {
+    cwd: string;
+    timeoutMs: number;
+    signal?: AbortSignal;
+    env?: NodeJS.ProcessEnv;
+  }
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       cwd: options.cwd,
       shell: false,
+      env: options.env ?? process.env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
@@ -438,7 +674,7 @@ async function probeAudioDuration(
 ): Promise<number | null> {
   try {
     const { stdout } = await runProcess(
-      'ffprobe',
+      getFfprobeBin(),
       [
         '-v',
         'error',
@@ -464,7 +700,7 @@ async function isAnimatedGif(
 ): Promise<boolean> {
   try {
     const { stdout } = await runProcess(
-      'ffprobe',
+      getFfprobeBin(),
       [
         '-v',
         'error',
@@ -484,6 +720,200 @@ async function isAnimatedGif(
   } catch {
     return false;
   }
+}
+
+async function probeVideoDimensions(
+  workDir: string,
+  filename: string,
+  signal?: AbortSignal
+): Promise<{ width: number; height: number } | null> {
+  try {
+    const { stdout } = await runProcess(
+      getFfprobeBin(),
+      [
+        '-v',
+        'error',
+        '-select_streams',
+        'v:0',
+        '-show_entries',
+        'stream=width,height',
+        '-of',
+        'csv=s=x:p=0',
+        filename,
+      ],
+      { cwd: workDir, timeoutMs: 15000, signal }
+    );
+    const [wStr, hStr] = stdout.trim().split('x');
+    const width = Number.parseInt(wStr ?? '', 10);
+    const height = Number.parseInt(hStr ?? '', 10);
+    if (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0) {
+      return {
+        width: Math.floor(width / 2) * 2,
+        height: Math.floor(height / 2) * 2,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+const KINSOKU_HEAD_FORBIDDEN = new Set(
+  '、。，．！？!?,.)）】」』》〉・ー〜～：；:;'.split('')
+);
+const PREFERRED_BREAK_AFTER = new Set(
+  '、。，．！？!?・」』）】》〉：； '.split('')
+);
+
+function getCharDisplayWidth(ch: string): number {
+  const code = ch.codePointAt(0) ?? 0;
+  // ASCII printable characters and half-width Katakana
+  if ((code >= 0x20 && code <= 0x7e) || (code >= 0xff61 && code <= 0xff9f)) {
+    return 0.55;
+  }
+  return 1.0;
+}
+
+function wrapSubtitleLine(line: string, maxUnits: number): string[] {
+  const chars = Array.from(line);
+  const totalWidth = chars.reduce((sum, ch) => sum + getCharDisplayWidth(ch), 0);
+  if (totalWidth <= maxUnits) {
+    return [line];
+  }
+
+  const result: string[] = [];
+  let cursor = 0;
+
+  while (cursor < chars.length) {
+    // Skip leading ASCII spaces on wrapped continuation lines
+    while (cursor < chars.length && result.length > 0 && chars[cursor] === ' ') {
+      cursor++;
+    }
+    if (cursor >= chars.length) break;
+
+    let accWidth = 0;
+    let end = cursor;
+    while (end < chars.length) {
+      const w = getCharDisplayWidth(chars[end]);
+      if (accWidth + w > maxUnits && end > cursor) {
+        break;
+      }
+      accWidth += w;
+      end++;
+    }
+
+    if (end >= chars.length) {
+      const tail = chars.slice(cursor).join('').trimEnd();
+      if (tail) result.push(tail);
+      break;
+    }
+
+    // Prefer breaking at natural Japanese punctuation or ASCII space within the last 35% of the line
+    let breakAt = end;
+    const minSearchIdx = Math.max(cursor + 1, end - Math.max(2, Math.floor((end - cursor) * 0.35)));
+    for (let i = end - 1; i >= minSearchIdx; i--) {
+      if (PREFERRED_BREAK_AFTER.has(chars[i])) {
+        breakAt = i + 1;
+        break;
+      }
+    }
+
+    // Basic Japanese kinsoku: avoid starting the next line with punctuation
+    if (breakAt < chars.length && KINSOKU_HEAD_FORBIDDEN.has(chars[breakAt])) {
+      if (breakAt - cursor > 1) {
+        // Pull the single punctuation char onto this line if it barely fits, else push previous char to next line
+        const lineWidth = chars
+          .slice(cursor, breakAt)
+          .reduce((s, c) => s + getCharDisplayWidth(c), 0);
+        if (lineWidth + getCharDisplayWidth(chars[breakAt]) <= maxUnits + 0.6) {
+          breakAt += 1;
+        } else if (breakAt - cursor > 2) {
+          breakAt -= 1;
+        }
+      }
+    }
+
+    const segment = chars.slice(cursor, breakAt).join('').trimEnd();
+    if (segment) {
+      result.push(segment);
+    }
+    cursor = breakAt;
+  }
+
+  return result.length > 0 ? result : [line];
+}
+
+function wrapSrtSubtitles(srtText: string, maxUnitsPerLine: number): string {
+  const safeMax = Math.max(4, maxUnitsPerLine);
+  const blocks = srtText.split(/\n{2,}/);
+  const wrappedBlocks = blocks.map((block) => {
+    const lines = block.split('\n');
+    const tcIdx = lines.findIndex((l) => l.includes('-->'));
+    if (tcIdx === -1) {
+      return block;
+    }
+    const header = lines.slice(0, tcIdx + 1);
+    const bodyLines = lines.slice(tcIdx + 1);
+    const wrappedBody = bodyLines.flatMap((line) =>
+      line.trim() ? wrapSubtitleLine(line, safeMax) : [line]
+    );
+    return [...header, ...wrappedBody].join('\n');
+  });
+  return wrappedBlocks.join('\n\n');
+}
+
+function computeAutoMaxCharsPerLine(
+  targetWidth: number,
+  targetHeight: number,
+  fontSize: number
+): number {
+  // libass scales SRT FontSize against virtual PlayResY=288
+  const charWidthPx = Math.max(1, fontSize * (targetHeight / 288));
+  // Leave generous horizontal breathing room (~7% on each side)
+  const usableWidthPx = targetWidth * 0.86;
+  return Math.max(4, Math.floor(usableWidthPx / charWidthPx));
+}
+
+type WhisperModel = 'tiny' | 'base' | 'small' | 'medium' | 'large-v3' | 'turbo';
+type WhisperLanguage = 'ja' | 'en' | 'auto';
+
+interface WhisperRunner {
+  command: 'whisper' | 'python3' | 'python';
+  prefixArgs: string[];
+  displayName: string;
+}
+
+const WHISPER_RUNNER_CANDIDATES: WhisperRunner[] = [
+  { command: 'whisper', prefixArgs: [], displayName: 'whisper' },
+  { command: 'python3', prefixArgs: ['-m', 'whisper'], displayName: 'python3 -m whisper' },
+  { command: 'python', prefixArgs: ['-m', 'whisper'], displayName: 'python -m whisper' },
+];
+
+let cachedWhisperCheck: { runner: WhisperRunner | null; checkedAt: number } | null =
+  null;
+
+async function detectWhisperRunner(forceRefresh = false): Promise<WhisperRunner | null> {
+  const now = Date.now();
+  if (!forceRefresh && cachedWhisperCheck && now - cachedWhisperCheck.checkedAt < 30000) {
+    return cachedWhisperCheck.runner;
+  }
+
+  for (const candidate of WHISPER_RUNNER_CANDIDATES) {
+    try {
+      await runProcess(candidate.command, [...candidate.prefixArgs, '--help'], {
+        cwd: os.tmpdir(),
+        timeoutMs: 8000,
+        env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+      });
+      cachedWhisperCheck = { runner: candidate, checkedAt: now };
+      return candidate;
+    } catch {
+      // try next candidate
+    }
+  }
+
+  cachedWhisperCheck = { runner: null, checkedAt: now };
+  return null;
 }
 
 const ALLOWED_TUNNEL_SUFFIXES = [
@@ -695,7 +1125,18 @@ async function startServer() {
     }
   });
 
-  // Server-side audio transcription via Gemini (WAV / MP3 up to 20MB)
+  // Check available transcription engines on this host (local Whisper CLI vs Gemini API)
+  app.get('/api/transcribe/engines', async (req: Request, res: Response) => {
+    const force = String(req.query.refresh ?? '') === 'true';
+    const runner = await detectWhisperRunner(force);
+    res.json({
+      whisperAvailable: runner !== null,
+      whisperCommand: runner ? runner.displayName : null,
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    });
+  });
+
+  // Server-side audio transcription via local Whisper CLI or Gemini API
   const rawAudioParser = express.raw({
     type: [
       'audio/wav',
@@ -705,7 +1146,7 @@ async function startServer() {
       'audio/mp3',
       'application/octet-stream',
     ],
-    limit: '20mb',
+    limit: '100mb',
   });
 
   app.post(
@@ -723,7 +1164,7 @@ async function startServer() {
           if (status === 413) {
             res.status(413).json({
               error:
-                '音声ファイルサイズが上限（20MB）を超えています。MP3形式に変換するか、短い音声ファイルをお試しください。',
+                '音声ファイルサイズが上限（100MB）を超えています。MP3形式に変換するか、短い音声ファイルをお試しください。',
             });
             return;
           }
@@ -748,6 +1189,10 @@ async function startServer() {
         return;
       }
 
+      const rawEngine = String(req.query.engine ?? 'whisper');
+      const engine: 'whisper' | 'gemini' =
+        rawEngine === 'gemini' ? 'gemini' : 'whisper';
+
       const rawFormat = String(req.query.format ?? 'plain');
       const format: TranscribeFormat =
         rawFormat === 'lines' ||
@@ -755,7 +1200,138 @@ async function startServer() {
         rawFormat === 'srt'
           ? rawFormat
           : 'plain';
-      const diarize = String(req.query.diarize ?? 'false') === 'true';
+      const diarize =
+        engine === 'gemini' && String(req.query.diarize ?? 'false') === 'true';
+
+      if (engine === 'whisper') {
+        const rawModel = String(req.query.whisperModel ?? 'small');
+        const whisperModel: WhisperModel =
+          rawModel === 'tiny' ||
+          rawModel === 'base' ||
+          rawModel === 'small' ||
+          rawModel === 'medium' ||
+          rawModel === 'large-v3' ||
+          rawModel === 'turbo'
+            ? rawModel
+            : 'small';
+
+        const rawLang = String(req.query.language ?? 'ja');
+        const language: WhisperLanguage =
+          rawLang === 'en' || rawLang === 'auto' ? rawLang : 'ja';
+
+        const runner = await detectWhisperRunner();
+        if (!runner) {
+          res.status(503).json({
+            error:
+              'この環境に Whisper コマンド（whisper / python -m whisper）が見つかりません。ローカル PC に openai-whisper をインストールして本アプリを起動するか、エンジンを「Gemini API」へ切り替えてください。',
+          });
+          return;
+        }
+
+        req.setTimeout(600000);
+        res.setTimeout(600000);
+
+        const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'voicevox-whisper-'));
+        const abortController = new AbortController();
+        const onClientClose = () => {
+          if (!res.writableFinished) {
+            abortController.abort();
+          }
+        };
+        res.on('close', onClientClose);
+
+        try {
+          const ext = detectedMime === 'audio/wav' ? 'wav' : 'mp3';
+          const inputFilename = `input.${ext}`;
+          await fs.writeFile(path.join(workDir, inputFilename), req.body);
+
+          const audioDurationSec = await probeAudioDuration(
+            workDir,
+            inputFilename,
+            abortController.signal
+          );
+
+          const whisperArgs: string[] = [
+            ...runner.prefixArgs,
+            inputFilename,
+            '--model',
+            whisperModel,
+            '--output_format',
+            'json',
+            '--output_dir',
+            '.',
+          ];
+          if (language !== 'auto') {
+            whisperArgs.push('--language', language);
+          }
+
+          await runProcess(runner.command, whisperArgs, {
+            cwd: workDir,
+            timeoutMs: 600000,
+            signal: abortController.signal,
+            env: {
+              ...process.env,
+              PYTHONUTF8: '1',
+              PYTHONIOENCODING: 'utf-8',
+            },
+          });
+
+          const jsonOutputPath = path.join(workDir, 'input.json');
+          const rawJson = await fs.readFile(jsonOutputPath, 'utf-8');
+          const parsed = JSON.parse(rawJson) as {
+            text?: unknown;
+            segments?: Array<{ start?: unknown; end?: unknown; text?: unknown }>;
+          };
+
+          const rawSegments = Array.isArray(parsed.segments)
+            ? parsed.segments.map((seg) => ({
+                startSeconds: Number(seg.start ?? 0),
+                endSeconds: Number(seg.end ?? 0),
+                text: typeof seg.text === 'string' ? seg.text.trim() : '',
+              }))
+            : [];
+
+          let text = '';
+          if (format === 'plain') {
+            text =
+              typeof parsed.text === 'string' && parsed.text.trim()
+                ? parsed.text.trim()
+                : rawSegments.map((s) => s.text).filter(Boolean).join('');
+          } else {
+            const segments = sanitizeTimedSegments(rawSegments, audioDurationSec);
+            text = formatTimedSegments(segments, format, false);
+          }
+
+          res.json({
+            text,
+            mimeType: detectedMime,
+            bytes: req.body.length,
+            engine: 'whisper',
+          });
+          return;
+        } catch (err) {
+          if (!res.headersSent) {
+            const message =
+              err instanceof Error
+                ? `ローカル Whisper の実行に失敗しました: ${err.message}`
+                : 'ローカル Whisper の実行に失敗しました。';
+            res.status(500).json({ error: message });
+          }
+          return;
+        } finally {
+          res.off('close', onClientClose);
+          await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+
+      // Gemini API branch (20MB inlineData cap)
+      if (req.body.length > 20 * 1024 * 1024) {
+        res.status(413).json({
+          error:
+            'Gemini API での文字起こしは 20MB 以下が上限です。MP3形式に変換するか、短い音声ファイルでお試しください。',
+        });
+        return;
+      }
 
       const needsStructuredSegments = format !== 'plain' || diarize;
       const base64Audio = req.body.toString('base64');
@@ -902,12 +1478,19 @@ async function startServer() {
     }
   );
 
-  // Server-side FFmpeg video creation: audio (WAV/MP3) + background image (JPEG/PNG/GIF) + SRT subtitles
+  // Inspect FFmpeg binary & available video encoders on this host (local PC or server)
+  app.get('/api/video/ffmpeg-info', async (req: Request, res: Response) => {
+    const force = String(req.query.refresh ?? '') === 'true';
+    const caps = await detectFfmpegCapabilities(force);
+    res.json(caps);
+  });
+
+  // Server-side / Local PC FFmpeg video creation: audio (WAV/MP3) + background image (JPEG/PNG/GIF) + SRT subtitles
   const videoUpload = multer({
     storage: multer.memoryStorage(),
     limits: {
       files: 3,
-      fileSize: 35 * 1024 * 1024, // 35MB per file ceiling
+      fileSize: 100 * 1024 * 1024, // 100MB per file ceiling (supports longer local WAVs)
     },
   }).fields([
     { name: 'audio', maxCount: 1 },
@@ -922,7 +1505,7 @@ async function startServer() {
         if (err) {
           if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
             res.status(413).json({
-              error: 'ファイルサイズが上限（35MB）を超えています。より小さいファイルを選択してください。',
+              error: 'ファイルサイズが上限（100MB）を超えています。より小さいファイルを選択してください。',
             });
             return;
           }
@@ -947,16 +1530,16 @@ async function startServer() {
         return;
       }
 
-      if (audioFile.buffer.length > 30 * 1024 * 1024) {
-        res.status(413).json({ error: '音声ファイルは 30MB 以下にしてください。' });
+      if (audioFile.buffer.length > 100 * 1024 * 1024) {
+        res.status(413).json({ error: '音声ファイルは 100MB 以下にしてください。' });
         return;
       }
-      if (imageFile.buffer.length > 15 * 1024 * 1024) {
-        res.status(413).json({ error: '背景画像は 15MB 以下にしてください。' });
+      if (imageFile.buffer.length > 20 * 1024 * 1024) {
+        res.status(413).json({ error: '背景画像は 20MB 以下にしてください。' });
         return;
       }
-      if (subtitleFile.buffer.length > 2 * 1024 * 1024) {
-        res.status(413).json({ error: 'SRT ファイルは 2MB 以下にしてください。' });
+      if (subtitleFile.buffer.length > 5 * 1024 * 1024) {
+        res.status(413).json({ error: 'SRT ファイルは 5MB 以下にしてください。' });
         return;
       }
 
@@ -984,6 +1567,15 @@ async function startServer() {
         return;
       }
 
+      const ffmpegCaps = await detectFfmpegCapabilities();
+      if (!ffmpegCaps.available) {
+        res.status(503).json({
+          error:
+            'この環境に FFmpeg が見つかりません。ローカル PC に FFmpeg をインストールして PATH を通すか（または .env の FFMPEG_PATH に設定）、モードを「ローカル PC 用コマンド生成」へ切り替えてください。',
+        });
+        return;
+      }
+
       const rawResolution = String(req.body?.resolution ?? '1280x720');
       const resolution: VideoResolutionPreset =
         rawResolution === 'source' ||
@@ -1005,21 +1597,96 @@ async function startServer() {
           ? parsedMarginV
           : 28;
 
+      const parsedOutline = Number.parseInt(String(req.body?.outline ?? '2'), 10);
+      const outline =
+        Number.isFinite(parsedOutline) && parsedOutline >= 0 && parsedOutline <= 6
+          ? parsedOutline
+          : 2;
+
       const rawAlignment = String(req.body?.alignment ?? 'bottom');
       const alignment: SubtitleAlignment =
         rawAlignment === 'top' || rawAlignment === 'middle' ? rawAlignment : 'bottom';
       const assAlignment = alignment === 'top' ? 6 : alignment === 'middle' ? 10 : 2;
 
+      const rawMaxChars = String(req.body?.maxCharsPerLine ?? '').trim();
+      const parsedMaxChars = rawMaxChars ? Number.parseInt(rawMaxChars, 10) : NaN;
+      const explicitMaxChars =
+        Number.isFinite(parsedMaxChars) && parsedMaxChars >= 4 && parsedMaxChars <= 60
+          ? parsedMaxChars
+          : null;
+
+      const rawFontName = String(req.body?.fontName ?? 'auto');
+      const fontName: SubtitleFontOption = ALLOWED_SUBTITLE_FONTS.includes(
+        rawFontName as SubtitleFontOption
+      )
+        ? (rawFontName as SubtitleFontOption)
+        : 'auto';
+
+      const rawCodec = String(req.body?.videoCodec ?? 'libx264');
+      const videoCodec: VideoCodecOption = ALLOWED_VIDEO_CODECS.includes(
+        rawCodec as VideoCodecOption
+      )
+        ? (rawCodec as VideoCodecOption)
+        : 'libx264';
+
+      if (!ffmpegCaps.encoders.includes(videoCodec)) {
+        res.status(400).json({
+          error: `選択された映像コーデック（${videoCodec}）はこの環境の FFmpeg で利用できません。利用可能なコーデック: ${ffmpegCaps.encoders.join(', ')}`,
+        });
+        return;
+      }
+
+      const rawPreset = String(req.body?.preset ?? 'ultrafast');
+      const preset: VideoPresetOption = ALLOWED_VIDEO_PRESETS.includes(
+        rawPreset as VideoPresetOption
+      )
+        ? (rawPreset as VideoPresetOption)
+        : 'ultrafast';
+
+      const parsedCrf = Number.parseInt(String(req.body?.crf ?? '23'), 10);
+      const crf =
+        Number.isFinite(parsedCrf) && parsedCrf >= 15 && parsedCrf <= 35
+          ? parsedCrf
+          : 23;
+
+      const rawFps = String(req.body?.fps ?? 'auto');
+      const fps: VideoFpsOption = ALLOWED_VIDEO_FPS.includes(rawFps as VideoFpsOption)
+        ? (rawFps as VideoFpsOption)
+        : 'auto';
+
+      const rawAudioBitrate = String(req.body?.audioBitrate ?? '192k');
+      const audioBitrate: AudioBitrateOption = ALLOWED_AUDIO_BITRATES.includes(
+        rawAudioBitrate as AudioBitrateOption
+      )
+        ? (rawAudioBitrate as AudioBitrateOption)
+        : '192k';
+
+      const rawTune = String(req.body?.tune ?? 'stillimage');
+      const tune: VideoTuneOption = ALLOWED_VIDEO_TUNES.includes(
+        rawTune as VideoTuneOption
+      )
+        ? (rawTune as VideoTuneOption)
+        : 'stillimage';
+
+      const faststart = String(req.body?.faststart ?? 'true') !== 'false';
+
+      req.setTimeout(600000);
+      res.setTimeout(600000);
+
       const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'voicevox-video-'));
       const abortController = new AbortController();
       const onClientClose = () => {
-        if (!res.writableEnded) {
+        if (!res.writableFinished) {
           abortController.abort();
         }
       };
-      req.on('close', onClientClose);
+      res.on('close', onClientClose);
+
+      let ffmpegCommandDisplay = '';
 
       try {
+        const ffmpegBin = getFfmpegBin();
+
         // Fixed safe filenames inside isolated temp directory (never trust user filenames)
         const audioExt = audioMime === 'audio/wav' ? 'wav' : 'mp3';
         const audioFilename = `audio.${audioExt}`;
@@ -1030,15 +1697,38 @@ async function startServer() {
         await Promise.all([
           fs.writeFile(path.join(workDir, audioFilename), audioFile.buffer),
           fs.writeFile(path.join(workDir, bgFilename), imageFile.buffer),
-          fs.writeFile(path.join(workDir, srtFilename), `${srtText}\n`, 'utf-8'),
         ]);
 
-        const [audioDuration, animatedGif] = await Promise.all([
+        const [audioDuration, animatedGif, sourceDims] = await Promise.all([
           probeAudioDuration(workDir, audioFilename, abortController.signal),
           imageKind === 'gif'
             ? isAnimatedGif(workDir, bgFilename, abortController.signal)
             : Promise.resolve(false),
+          resolution === 'source'
+            ? probeVideoDimensions(workDir, bgFilename, abortController.signal)
+            : Promise.resolve(null),
         ]);
+
+        const targetDims =
+          resolution === 'source'
+            ? (sourceDims ?? { width: 1280, height: 720 })
+            : (() => {
+                const [wStr, hStr] = resolution.split('x');
+                return {
+                  width: Number.parseInt(wStr, 10),
+                  height: Number.parseInt(hStr, 10),
+                };
+              })();
+
+        const maxUnitsPerLine =
+          explicitMaxChars ??
+          computeAutoMaxCharsPerLine(targetDims.width, targetDims.height, fontSize);
+        const wrappedSrt = wrapSrtSubtitles(srtText, maxUnitsPerLine);
+        await fs.writeFile(
+          path.join(workDir, srtFilename),
+          `${wrappedSrt}\n`,
+          'utf-8'
+        );
 
         const scaleFilter =
           resolution === 'source'
@@ -1048,42 +1738,88 @@ async function startServer() {
                 return `scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1`;
               })();
 
-        const forceStyle = `FontName=Unifont-JP,FontSize=${fontSize},Alignment=${assAlignment},MarginV=${marginV},Outline=2,Shadow=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000`;
-        const vfFilter = `${scaleFilter},subtitles=${srtFilename}:force_style='${forceStyle}'`;
+        const marginLR = targetDims.width < targetDims.height ? 12 : 20;
+        const resolvedFontName =
+          fontName === 'auto'
+            ? process.platform === 'linux'
+              ? 'Unifont-JP'
+              : null
+            : fontName;
+        const fontStylePart = resolvedFontName ? `FontName=${resolvedFontName},` : '';
+        const forceStyle = `${fontStylePart}FontSize=${fontSize},Alignment=${assAlignment},MarginV=${marginV},MarginL=${marginLR},MarginR=${marginLR},Outline=${outline},Shadow=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000`;
 
         const ffmpegArgs: string[] = ['-hide_banner', '-loglevel', 'error'];
+        let vfFilter: string;
 
         if (animatedGif) {
+          vfFilter = `${scaleFilter},subtitles=${srtFilename}:force_style='${forceStyle}',format=yuv420p`;
           ffmpegArgs.push('-stream_loop', '-1', '-i', bgFilename);
         } else {
-          ffmpegArgs.push('-loop', '1', '-framerate', '30', '-i', bgFilename);
+          // Pre-scale static background image (JPEG/PNG/static GIF) once so FFmpeg does not rescale thousands of frames
+          const scaledBgFilename = 'bg_scaled.jpg';
+          await runProcess(
+            ffmpegBin,
+            [
+              '-hide_banner',
+              '-loglevel',
+              'error',
+              '-i',
+              bgFilename,
+              '-vf',
+              `${scaleFilter},format=yuv420p`,
+              '-q:v',
+              '2',
+              '-frames:v',
+              '1',
+              '-y',
+              scaledBgFilename,
+            ],
+            {
+              cwd: workDir,
+              timeoutMs: 30000,
+              signal: abortController.signal,
+            }
+          );
+
+          const staticFps = fps === 'auto' ? '5' : fps;
+          vfFilter = `subtitles=${srtFilename}:force_style='${forceStyle}',format=yuv420p`;
+          ffmpegArgs.push('-loop', '1', '-framerate', staticFps, '-i', scaledBgFilename);
         }
 
         ffmpegArgs.push('-i', audioFilename);
+        // Explicitly map background video and input audio (ignores any embedded MP3 album art)
+        ffmpegArgs.push('-map', '0:v:0', '-map', '1:a:0');
         ffmpegArgs.push('-vf', vfFilter);
-        ffmpegArgs.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23');
-        if (!animatedGif) {
-          ffmpegArgs.push('-tune', 'stillimage');
+        if (animatedGif && fps !== 'auto') {
+          ffmpegArgs.push('-r', fps);
         }
+        ffmpegArgs.push(
+          ...buildVideoCodecArgs(videoCodec, preset, crf, tune, animatedGif)
+        );
         ffmpegArgs.push(
           '-pix_fmt',
           'yuv420p',
           '-c:a',
           'aac',
           '-b:a',
-          '192k',
-          '-movflags',
-          '+faststart'
+          audioBitrate
         );
+        if (faststart) {
+          ffmpegArgs.push('-movflags', '+faststart');
+        }
 
         if (audioDuration !== null) {
           ffmpegArgs.push('-t', audioDuration.toFixed(3));
         }
         ffmpegArgs.push('-shortest', '-y', outputFilename);
 
-        await runProcess('ffmpeg', ffmpegArgs, {
+        ffmpegCommandDisplay = `ffmpeg ${ffmpegArgs
+          .map((arg) => (/[\s'":,=]/.test(arg) ? `"${arg}"` : arg))
+          .join(' ')}`;
+
+        await runProcess(ffmpegBin, ffmpegArgs, {
           cwd: workDir,
-          timeoutMs: 180000,
+          timeoutMs: 600000,
           signal: abortController.signal,
         });
 
@@ -1096,17 +1832,25 @@ async function startServer() {
         if (audioDuration !== null) {
           res.setHeader('X-Video-Duration', audioDuration.toFixed(3));
         }
+        res.setHeader('X-Video-Max-Chars', String(maxUnitsPerLine));
+        const asciiCmd = ffmpegCommandDisplay.replace(/[^\x20-\x7e]/g, '');
+        if (asciiCmd) {
+          res.setHeader('X-FFmpeg-Command', asciiCmd);
+        }
         res.send(videoBuffer);
       } catch (err) {
         if (!res.headersSent) {
-          const message =
+          const baseMessage =
             err instanceof Error
               ? err.message
               : 'FFmpeg による動画作成に失敗しました。';
+          const message = ffmpegCommandDisplay
+            ? `${baseMessage}\n実行コマンド: ${ffmpegCommandDisplay}`
+            : baseMessage;
           res.status(500).json({ error: message });
         }
       } finally {
-        req.off('close', onClientClose);
+        res.off('close', onClientClose);
         await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
       }
     }

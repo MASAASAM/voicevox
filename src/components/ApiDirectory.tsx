@@ -84,7 +84,7 @@ export function ApiDirectory({
                 onClick={() => setMethodFilter(method)}
                 className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                   methodFilter === method
-                    ? 'bg-white text-[#111827] shadow-xs'
+                    ? 'bg-[#0F8A5F] text-white'
                     : 'text-[#6B7280] hover:text-[#111827]'
                 }`}
               >

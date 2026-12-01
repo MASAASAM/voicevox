@@ -86,7 +86,7 @@ export function Sidebar({
                 onClick={() => onSelectTab(item.id)}
                 className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
                   isActive
-                    ? 'bg-[#0F8A5F]/10 text-[#0B6E4B]'
+                    ? 'bg-[#0F8A5F] text-white'
                     : 'text-[#4B5563] hover:bg-[#F3F4F6] hover:text-[#111827]'
                 }`}
               >
@@ -97,7 +97,7 @@ export function Sidebar({
                 {typeof item.count === 'number' && item.count > 0 && (
                   <span
                     className={`text-xs font-mono tabular-nums ${
-                      isActive ? 'text-[#0B6E4B]' : 'text-[#6B7280]'
+                      isActive ? 'text-white/90' : 'text-[#6B7280]'
                     }`}
                   >
                     {item.count}

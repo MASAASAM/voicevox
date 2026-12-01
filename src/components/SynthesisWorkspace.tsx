@@ -331,7 +331,7 @@ export function SynthesisWorkspace({
                     onClick={() => setConnectMethod('tunnel')}
                     className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                       connectMethod === 'tunnel'
-                        ? 'bg-white text-[#111827] shadow-xs'
+                        ? 'bg-[#0F8A5F] text-white'
                         : 'text-[#4B5563] hover:text-[#111827]'
                     }`}
                   >
@@ -344,7 +344,7 @@ export function SynthesisWorkspace({
                     onClick={() => setConnectMethod('bridge')}
                     className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                       connectMethod === 'bridge'
-                        ? 'bg-white text-[#111827] shadow-xs'
+                        ? 'bg-[#0F8A5F] text-white'
                         : 'text-[#4B5563] hover:text-[#111827]'
                     }`}
                   >
@@ -859,7 +859,7 @@ export function SynthesisWorkspace({
                     onClick={() => onAudioFormatChange('wav')}
                     className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap disabled:opacity-50 ${
                       audioFormat === 'wav'
-                        ? 'bg-white text-[#111827] shadow-xs'
+                        ? 'bg-[#0F8A5F] text-white'
                         : 'text-[#6B7280] hover:text-[#111827]'
                     }`}
                   >
@@ -871,7 +871,7 @@ export function SynthesisWorkspace({
                     onClick={() => onAudioFormatChange('mp3')}
                     className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap disabled:opacity-50 ${
                       audioFormat === 'mp3'
-                        ? 'bg-white text-[#111827] shadow-xs'
+                        ? 'bg-[#0F8A5F] text-white'
                         : 'text-[#6B7280] hover:text-[#111827]'
                     }`}
                   >
@@ -893,7 +893,7 @@ export function SynthesisWorkspace({
                     onClick={() => onSeparatorChange('')}
                     className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap disabled:opacity-50 ${
                       filenameSeparator === ''
-                        ? 'bg-white text-[#111827] shadow-xs'
+                        ? 'bg-[#0F8A5F] text-white'
                         : 'text-[#6B7280] hover:text-[#111827]'
                     }`}
                   >
@@ -905,7 +905,7 @@ export function SynthesisWorkspace({
                     onClick={() => onSeparatorChange('_')}
                     className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap disabled:opacity-50 ${
                       filenameSeparator === '_'
-                        ? 'bg-white text-[#111827] shadow-xs'
+                        ? 'bg-[#0F8A5F] text-white'
                         : 'text-[#6B7280] hover:text-[#111827]'
                     }`}
                   >

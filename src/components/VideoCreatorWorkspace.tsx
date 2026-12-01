@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -8,23 +9,46 @@ import {
 } from 'react';
 import {
   AlertCircle,
+  Check,
   CheckCircle2,
+  Copy,
   Download,
   FileAudio,
   FileText,
   Film,
   Image as ImageIcon,
   Loader2,
+  RefreshCw,
+  RotateCcw,
   Square,
+  Terminal,
   X,
 } from 'lucide-react';
 import {
+  AUDIO_BITRATE_OPTIONS,
+  buildLocalFfmpegCommand,
+  computeAutoMaxCharsClient,
   createVideoWithFfmpeg,
   detectVideoAudioKind,
   detectVideoImageKind,
+  fetchFfmpegCapabilities,
   isSrtFile,
+  SUBTITLE_FONT_OPTIONS,
+  VIDEO_CODEC_OPTIONS,
+  VIDEO_FPS_OPTIONS,
+  VIDEO_PRESET_OPTIONS,
+  VIDEO_TUNE_OPTIONS,
+  wrapSrtClient,
+  type AudioBitrateOption,
+  type FfmpegCapabilities,
+  type LocalShellTarget,
   type SubtitleAlignment,
+  type SubtitleFontOption,
+  type VideoCodecOption,
+  type VideoFpsOption,
+  type VideoPresetOption,
   type VideoResolutionPreset,
+  type VideoTuneOption,
 } from '../services/videoApi';
 import {
   formatDateYYYYMMDD,
@@ -46,6 +70,13 @@ function formatDuration(seconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+function detectDefaultShell(): LocalShellTarget {
+  if (typeof navigator === 'undefined') return 'powershell';
+  const ua = navigator.userAgent.toLowerCase();
+  if (ua.includes('win')) return 'powershell';
+  return 'posix';
+}
+
 export interface ImportedVideoFiles {
   id: number;
   audioFile: File | null;
@@ -56,9 +87,15 @@ interface VideoCreatorWorkspaceProps {
   importedFiles?: ImportedVideoFiles | null;
 }
 
+type ExecutionMode = 'direct' | 'local-command';
+
 export function VideoCreatorWorkspace({
   importedFiles,
 }: VideoCreatorWorkspaceProps = {}) {
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>('direct');
+  const [ffmpegCaps, setFfmpegCaps] = useState<FfmpegCapabilities | null>(null);
+  const [checkingFfmpeg, setCheckingFfmpeg] = useState(false);
+
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [audioDuration, setAudioDuration] = useState<number | null>(null);
@@ -71,6 +108,7 @@ export function VideoCreatorWorkspace({
   } | null>(null);
 
   const [subtitleFile, setSubtitleFile] = useState<File | null>(null);
+  const [subtitleRawText, setSubtitleRawText] = useState<string>('');
   const [subtitleCueCount, setSubtitleCueCount] = useState<number>(0);
   const [subtitlePreview, setSubtitlePreview] = useState<string>('');
 
@@ -78,11 +116,33 @@ export function VideoCreatorWorkspace({
     null
   );
 
+  // Basic & subtitle options
   const [resolution, setResolution] = useState<VideoResolutionPreset>('1280x720');
   const [fontSize, setFontSize] = useState<number>(24);
   const [alignment, setAlignment] = useState<SubtitleAlignment>('bottom');
   const [marginV, setMarginV] = useState<number>(28);
+  const [maxCharsInput, setMaxCharsInput] = useState<string>('');
+  const [fontName, setFontName] = useState<SubtitleFontOption>('auto');
+  const [outline, setOutline] = useState<number>(2);
 
+  // FFmpeg encoding options
+  const [videoCodec, setVideoCodec] = useState<VideoCodecOption>('libx264');
+  const [preset, setPreset] = useState<VideoPresetOption>('ultrafast');
+  const [crf, setCrf] = useState<number>(23);
+  const [fps, setFps] = useState<VideoFpsOption>('auto');
+  const [audioBitrate, setAudioBitrate] = useState<AudioBitrateOption>('192k');
+  const [tune, setTune] = useState<VideoTuneOption>('stillimage');
+  const [faststart, setFaststart] = useState<boolean>(true);
+
+  // Local command mode states
+  const [localShell, setLocalShell] = useState<LocalShellTarget>(() =>
+    detectDefaultShell()
+  );
+  const [useWrappedSrtInCommand, setUseWrappedSrtInCommand] = useState<boolean>(true);
+  const [copiedLocalCmd, setCopiedLocalCmd] = useState<boolean>(false);
+  const [copiedExecutedCmd, setCopiedExecutedCmd] = useState<boolean>(false);
+
+  // Execution states
   const [isCreating, setIsCreating] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -90,12 +150,29 @@ export function VideoCreatorWorkspace({
   const [videoFilename, setVideoFilename] = useState<string>('');
   const [videoSizeBytes, setVideoSizeBytes] = useState<number>(0);
   const [videoDurationSec, setVideoDurationSec] = useState<number | null>(null);
+  const [executedCommand, setExecutedCommand] = useState<string | null>(null);
 
   const audioInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const subtitleInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const lastImportedIdRef = useRef<number | null>(null);
+
+  const checkFfmpeg = useCallback(async (refresh = false) => {
+    setCheckingFfmpeg(true);
+    try {
+      const caps = await fetchFfmpegCapabilities(refresh);
+      setFfmpegCaps(caps);
+    } catch {
+      setFfmpegCaps(null);
+    } finally {
+      setCheckingFfmpeg(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkFfmpeg(false);
+  }, [checkFfmpeg]);
 
   useEffect(() => {
     return () => {
@@ -121,34 +198,17 @@ export function VideoCreatorWorkspace({
     };
   }, [videoUrl]);
 
+  // If switching to direct mode while an encoder unsupported on this host is selected, revert to first available
   useEffect(() => {
-    if (!importedFiles || importedFiles.id === lastImportedIdRef.current) return;
-    lastImportedIdRef.current = importedFiles.id;
-
-    if (importedFiles.audioFile) {
-      handleSelectAudio(importedFiles.audioFile);
+    if (
+      executionMode === 'direct' &&
+      ffmpegCaps?.available &&
+      ffmpegCaps.encoders.length > 0 &&
+      !ffmpegCaps.encoders.includes(videoCodec)
+    ) {
+      setVideoCodec(ffmpegCaps.encoders[0]);
     }
-    void handleSelectSubtitle(importedFiles.srtFile);
-  }, [importedFiles]);
-
-  const audioKind = useMemo(
-    () => (audioFile ? detectVideoAudioKind(audioFile) : null),
-    [audioFile]
-  );
-
-  const imageKind = useMemo(
-    () => (imageFile ? detectVideoImageKind(imageFile) : null),
-    [imageFile]
-  );
-
-  const vfPreview = useMemo(() => {
-    const srtName = subtitleFile ? subtitleFile.name : 'subtitles.srt';
-    const scalePart =
-      resolution === 'source'
-        ? 'scale=trunc(iw/2)*2:trunc(ih/2)*2'
-        : `scale=${resolution.replace('x', ':')}:force_original_aspect_ratio=decrease,pad=${resolution.replace('x', ':')}:(ow-iw)/2:(oh-ih)/2:black`;
-    return `-vf "${scalePart},subtitles=${srtName}"`;
-  }, [resolution, subtitleFile]);
+  }, [executionMode, ffmpegCaps, videoCodec]);
 
   const handleSelectAudio = (file: File) => {
     const kind = detectVideoAudioKind(file);
@@ -189,7 +249,11 @@ export function VideoCreatorWorkspace({
       } catch {
         decoded = new TextDecoder('shift_jis').decode(buffer);
       }
-      const normalized = decoded.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trim();
+      const normalized = decoded
+        .replace(/^\uFEFF/, '')
+        .replace(/\r\n/g, '\n')
+        .replace(/\r/g, '\n')
+        .trim();
       if (!normalized.includes('-->')) {
         setErrorMessage('SRT ファイル内に有効なタイムコード（-->）が見つかりませんでした。');
         return;
@@ -201,12 +265,120 @@ export function VideoCreatorWorkspace({
 
       setErrorMessage(null);
       setSubtitleFile(file);
+      setSubtitleRawText(normalized);
       setSubtitleCueCount(cues);
       setSubtitlePreview(previewLines);
     } catch {
       setErrorMessage('SRT ファイルの読み込みに失敗しました。');
     }
   };
+
+  useEffect(() => {
+    if (!importedFiles || importedFiles.id === lastImportedIdRef.current) return;
+    lastImportedIdRef.current = importedFiles.id;
+
+    if (importedFiles.audioFile) {
+      handleSelectAudio(importedFiles.audioFile);
+    }
+    void handleSelectSubtitle(importedFiles.srtFile);
+  }, [importedFiles]);
+
+  const audioKind = useMemo(
+    () => (audioFile ? detectVideoAudioKind(audioFile) : null),
+    [audioFile]
+  );
+
+  const imageKind = useMemo(
+    () => (imageFile ? detectVideoImageKind(imageFile) : null),
+    [imageFile]
+  );
+
+  const effectiveMaxChars = useMemo(() => {
+    const parsed = maxCharsInput.trim()
+      ? Number.parseInt(maxCharsInput.trim(), 10)
+      : NaN;
+    if (Number.isFinite(parsed) && parsed >= 4 && parsed <= 60) {
+      return parsed;
+    }
+    const dims =
+      resolution === 'source'
+        ? (imageDimensions ?? { width: 1280, height: 720 })
+        : (() => {
+            const [wStr, hStr] = resolution.split('x');
+            return {
+              width: Number.parseInt(wStr, 10),
+              height: Number.parseInt(hStr, 10),
+            };
+          })();
+    return computeAutoMaxCharsClient(dims.width, dims.height, fontSize);
+  }, [maxCharsInput, resolution, imageDimensions, fontSize]);
+
+  const wrappedSrtFilename = useMemo(() => {
+    if (!subtitleFile) return 'subtitles_wrapped.srt';
+    const base = subtitleFile.name.replace(/\.srt$/i, '');
+    return `${base}_wrapped.srt`;
+  }, [subtitleFile]);
+
+  const localFfmpegCommand = useMemo(() => {
+    const imgName = imageFile?.name || 'background.jpg';
+    const audName = audioFile?.name || 'audio.wav';
+    const srtName =
+      useWrappedSrtInCommand && subtitleFile
+        ? wrappedSrtFilename
+        : subtitleFile?.name || 'subtitles.srt';
+    const outBase = audioFile
+      ? sanitizeFilenameSegment(audioFile.name.replace(/\.(wav|mp3)$/i, ''), 50)
+      : 'output';
+
+    return buildLocalFfmpegCommand({
+      options: {
+        resolution,
+        fontSize,
+        marginV,
+        alignment,
+        maxCharsPerLine: effectiveMaxChars,
+        fontName,
+        outline,
+        videoCodec,
+        preset,
+        crf,
+        fps,
+        audioBitrate,
+        tune,
+        faststart,
+      },
+      shell: localShell,
+      imageFilename: imgName,
+      audioFilename: audName,
+      subtitleFilename: srtName,
+      outputFilename: `${outBase}.mp4`,
+      isGif: imageKind === 'gif',
+      audioDurationSec: audioDuration,
+    });
+  }, [
+    imageFile,
+    audioFile,
+    subtitleFile,
+    useWrappedSrtInCommand,
+    wrappedSrtFilename,
+    resolution,
+    fontSize,
+    marginV,
+    alignment,
+    effectiveMaxChars,
+    fontName,
+    outline,
+    videoCodec,
+    preset,
+    crf,
+    fps,
+    audioBitrate,
+    tune,
+    faststart,
+    localShell,
+    imageKind,
+    audioDuration,
+  ]);
 
   const handleDropFor = (
     target: 'audio' | 'image' | 'subtitle',
@@ -234,6 +406,23 @@ export function VideoCreatorWorkspace({
     else void handleSelectSubtitle(file);
   };
 
+  const handleResetEncodingOptions = () => {
+    setResolution('1280x720');
+    setAlignment('bottom');
+    setFontSize(24);
+    setMarginV(28);
+    setMaxCharsInput('');
+    setFontName('auto');
+    setOutline(2);
+    setVideoCodec('libx264');
+    setPreset('ultrafast');
+    setCrf(23);
+    setFps('auto');
+    setAudioBitrate('192k');
+    setTune('stillimage');
+    setFaststart(true);
+  };
+
   const allFilesReady = Boolean(audioFile && imageFile && subtitleFile);
 
   const handleCreateVideo = async () => {
@@ -247,6 +436,16 @@ export function VideoCreatorWorkspace({
     setErrorMessage(null);
 
     try {
+      const parsedMaxChars = maxCharsInput.trim()
+        ? Number.parseInt(maxCharsInput.trim(), 10)
+        : NaN;
+      const maxCharsPerLine =
+        Number.isFinite(parsedMaxChars) &&
+        parsedMaxChars >= 4 &&
+        parsedMaxChars <= 60
+          ? parsedMaxChars
+          : null;
+
       const result = await createVideoWithFfmpeg(
         {
           audioFile,
@@ -256,6 +455,16 @@ export function VideoCreatorWorkspace({
           fontSize,
           marginV,
           alignment,
+          maxCharsPerLine,
+          fontName,
+          outline,
+          videoCodec,
+          preset,
+          crf,
+          fps,
+          audioBitrate,
+          tune,
+          faststart,
         },
         controller.signal
       );
@@ -271,6 +480,7 @@ export function VideoCreatorWorkspace({
       setVideoFilename(nextFilename);
       setVideoSizeBytes(result.blob.size);
       setVideoDurationSec(result.durationSec ?? audioDuration);
+      setExecutedCommand(result.executedCommand);
 
       triggerBrowserDownload(nextVideoUrl, nextFilename);
     } catch (err) {
@@ -294,6 +504,41 @@ export function VideoCreatorWorkspace({
     setIsCreating(false);
   };
 
+  const handleCopyLocalCommand = async () => {
+    try {
+      await navigator.clipboard.writeText(localFfmpegCommand);
+      setCopiedLocalCmd(true);
+      setTimeout(() => setCopiedLocalCmd(false), 1800);
+    } catch {
+      setErrorMessage('コマンドのコピーに失敗しました。');
+    }
+  };
+
+  const handleCopyExecutedCommand = async () => {
+    if (!executedCommand) return;
+    try {
+      await navigator.clipboard.writeText(executedCommand);
+      setCopiedExecutedCmd(true);
+      setTimeout(() => setCopiedExecutedCmd(false), 1800);
+    } catch {
+      setErrorMessage('コマンドのコピーに失敗しました。');
+    }
+  };
+
+  const handleDownloadWrappedSrt = () => {
+    if (!subtitleRawText) return;
+    const wrapped = wrapSrtClient(subtitleRawText, effectiveMaxChars);
+    const blob = new Blob([`${wrapped}\n`], {
+      type: 'application/x-subrip;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    triggerBrowserDownload(url, wrappedSrtFilename);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const isPresetSupported = videoCodec !== 'h264_videotoolbox';
+  const isTuneSupported = videoCodec === 'libx264' || videoCodec === 'libx265';
+
   return (
     <div className="max-w-[1040px] mx-auto px-6 py-8 space-y-6">
       {/* Page Title */}
@@ -302,15 +547,15 @@ export function VideoCreatorWorkspace({
           動画作成
         </h1>
         <p className="text-sm text-[#6B7280]">
-          音声（WAV / MP3）・背景画像（JPEG / PNG / GIF）・字幕（SRT）の3ファイルを読み込み、音声と同じ長さの MP4 動画を FFmpeg で作成します。
+          音声（WAV / MP3）・背景画像（JPEG / PNG / GIF）・字幕（SRT）から MP4 動画を FFmpeg で作成します。ローカル PC の FFmpeg での直接実行・コマンド生成の両方に対応しています。
         </p>
       </div>
 
-      {/* 3 Input Files Section */}
+      {/* 3 Input Files & FFmpeg Options Card */}
       <section className="bg-white border border-[#E5E7EB] rounded-xl overflow-hidden">
         <div className="px-6 py-4 border-b border-[#E5E7EB] flex items-center justify-between gap-4">
           <h2 className="text-sm font-semibold text-[#111827]">
-            入力ファイル（3ファイル必須）
+            入力ファイル（{executionMode === 'direct' ? '3ファイル必須' : 'ファイル名参照・任意'}）
           </h2>
           <span className="text-xs text-[#6B7280] font-mono tabular-nums whitespace-nowrap">
             {[audioFile, imageFile, subtitleFile].filter(Boolean).length} / 3 選択済み
@@ -406,7 +651,7 @@ export function VideoCreatorWorkspace({
                   </div>
                 ) : (
                   <p className="text-xs text-[#6B7280] leading-relaxed">
-                    WAV または MP3 ファイルをドロップ、または選択してください。動画の長さはこの音声に一致します。
+                    WAV または MP3 ファイルをドロップ、または選択してください（最大 100MB）。
                   </p>
                 )}
               </div>
@@ -537,6 +782,7 @@ export function VideoCreatorWorkspace({
                       disabled={isCreating}
                       onClick={() => {
                         setSubtitleFile(null);
+                        setSubtitleRawText('');
                         setSubtitleCueCount(0);
                         setSubtitlePreview('');
                       }}
@@ -564,7 +810,7 @@ export function VideoCreatorWorkspace({
                   </div>
                 ) : (
                   <p className="text-xs text-[#6B7280] leading-relaxed">
-                    SRT 字幕ファイルをドロップ、または選択してください。FFmpeg の <code className="font-mono">-vf subtitles=...</code> で焼き込みます。
+                    SRT 字幕ファイルをドロップ、または選択してください。長い行は解像度に合わせて自動改行されます。
                   </p>
                 )}
               </div>
@@ -580,9 +826,105 @@ export function VideoCreatorWorkspace({
             </div>
           </div>
 
-          {/* FFmpeg Output & Subtitle Options */}
+          {/* Execution Mode & Local FFmpeg Detection Bar */}
+          <div className="pt-4 border-t border-[#F3F4F6] space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-medium text-[#4B5563] whitespace-nowrap">
+                  実行方式:
+                </span>
+                <div
+                  role="group"
+                  aria-label="FFmpeg 実行方式"
+                  className="inline-flex rounded-lg border border-[#D1D5DB] bg-[#F9FAFB] p-0.5"
+                >
+                  {(
+                    [
+                      { id: 'direct', label: 'FFmpeg で直接生成（ローカルPC / サーバー）' },
+                      { id: 'local-command', label: 'ローカル PC 用コマンド生成' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={isCreating}
+                      onClick={() => {
+                        setExecutionMode(opt.id);
+                        setErrorMessage(null);
+                      }}
+                      className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap disabled:opacity-50 ${
+                        executionMode === opt.id
+                          ? 'bg-[#0F8A5F] text-white'
+                          : 'text-[#6B7280] hover:text-[#111827]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {ffmpegCaps && (
+                <div className="flex items-center gap-2 text-xs">
+                  {ffmpegCaps.available ? (
+                    <span className="inline-flex items-center gap-1 text-[#16A34A] whitespace-nowrap">
+                      <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>
+                        FFmpeg 検出済み
+                        {ffmpegCaps.version && (
+                          <>
+                            （<code className="font-mono">{ffmpegCaps.version.split('-')[0]}</code>）
+                          </>
+                        )}
+                      </span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 text-[#B45309] whitespace-nowrap">
+                      <AlertCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>この環境に FFmpeg 未導入</span>
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void checkFfmpeg(true)}
+                    disabled={checkingFfmpeg || isCreating}
+                    aria-label="FFmpeg 検出状態を再確認"
+                    className="p-1 text-[#6B7280] hover:text-[#111827] disabled:opacity-40 rounded"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${checkingFfmpeg ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {executionMode === 'direct' && ffmpegCaps && !ffmpegCaps.available && (
+              <p className="text-xs text-[#6B7280] leading-relaxed">
+                ローカル PC で FFmpeg をインストールして PATH に追加する（または <code className="font-mono text-[#374151]">.env</code> の <code className="font-mono text-[#374151]">FFMPEG_PATH</code> を指定する）と直接生成できます。コマンドのみ取得したい場合は「ローカル PC 用コマンド生成」を選択してください。
+              </p>
+            )}
+          </div>
+
+          {/* Basic & Subtitle Options */}
           <div className="pt-4 border-t border-[#F3F4F6] space-y-4">
-            <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-[#111827]">
+                画面・字幕設定
+              </h3>
+              <button
+                type="button"
+                disabled={isCreating}
+                onClick={handleResetEncodingOptions}
+                className="inline-flex items-center gap-1 text-xs text-[#6B7280] hover:text-[#111827] disabled:opacity-50"
+              >
+                <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                <span>設定を初期値に戻す</span>
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-3">
               {/* Resolution */}
               <div className="flex items-center gap-2">
                 <span className="text-xs font-medium text-[#4B5563] whitespace-nowrap">
@@ -608,7 +950,7 @@ export function VideoCreatorWorkspace({
                       onClick={() => setResolution(opt.id)}
                       className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap disabled:opacity-50 ${
                         resolution === opt.id
-                          ? 'bg-white text-[#111827] shadow-xs'
+                          ? 'bg-[#0F8A5F] text-white'
                           : 'text-[#6B7280] hover:text-[#111827]'
                       }`}
                     >
@@ -642,7 +984,7 @@ export function VideoCreatorWorkspace({
                       onClick={() => setAlignment(opt.id)}
                       className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap disabled:opacity-50 ${
                         alignment === opt.id
-                          ? 'bg-white text-[#111827] shadow-xs'
+                          ? 'bg-[#0F8A5F] text-white'
                           : 'text-[#6B7280] hover:text-[#111827]'
                       }`}
                     >
@@ -653,7 +995,7 @@ export function VideoCreatorWorkspace({
               </div>
 
               {/* Font Size */}
-              <label className="inline-flex items-center gap-2 text-xs font-medium text-[#4B5563] whitespace-nowrap">
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-[#4B5563] whitespace-nowrap">
                 <span>文字サイズ:</span>
                 <input
                   type="number"
@@ -674,7 +1016,7 @@ export function VideoCreatorWorkspace({
               </label>
 
               {/* Vertical Margin */}
-              <label className="inline-flex items-center gap-2 text-xs font-medium text-[#4B5563] whitespace-nowrap">
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-[#4B5563] whitespace-nowrap">
                 <span>上下余白:</span>
                 <input
                   type="number"
@@ -693,17 +1035,238 @@ export function VideoCreatorWorkspace({
                 />
                 <span className="text-[#6B7280]">px</span>
               </label>
+
+              {/* Max Chars Per Line */}
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-[#4B5563] whitespace-nowrap">
+                <span>1行上限:</span>
+                <input
+                  type="number"
+                  min={4}
+                  max={60}
+                  step={1}
+                  value={maxCharsInput}
+                  placeholder={`自動(${effectiveMaxChars})`}
+                  disabled={isCreating}
+                  onChange={(e) => setMaxCharsInput(e.target.value)}
+                  className="w-20 px-2 py-1 text-xs font-mono tabular-nums bg-white border border-[#D1D5DB] rounded-lg text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#0F8A5F] focus:outline-none"
+                />
+                <span className="text-[#6B7280]">文字</span>
+              </label>
+
+              {/* Subtitle Outline */}
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-[#4B5563] whitespace-nowrap">
+                <span>縁取り:</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={6}
+                  step={1}
+                  value={outline}
+                  disabled={isCreating}
+                  onChange={(e) => {
+                    const v = Number.parseInt(e.target.value, 10);
+                    if (Number.isFinite(v)) {
+                      setOutline(Math.min(6, Math.max(0, v)));
+                    }
+                  }}
+                  className="w-14 px-2 py-1 text-xs font-mono tabular-nums bg-white border border-[#D1D5DB] rounded-lg text-[#111827] focus:border-[#0F8A5F] focus:outline-none"
+                />
+                <span className="text-[#6B7280]">px</span>
+              </label>
+
+              {/* Subtitle Font */}
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-[#4B5563] whitespace-nowrap">
+                <span>字幕フォント:</span>
+                <select
+                  value={fontName}
+                  disabled={isCreating}
+                  onChange={(e) =>
+                    setFontName(e.target.value as SubtitleFontOption)
+                  }
+                  className="px-2.5 py-1 text-xs bg-white border border-[#D1D5DB] rounded-lg text-[#111827] focus:border-[#0F8A5F] focus:outline-none"
+                >
+                  {SUBTITLE_FONT_OPTIONS.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      {f.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          </div>
+
+          {/* FFmpeg Encoding Options */}
+          <div className="p-4 rounded-xl bg-[#F9FAFB] border border-[#E5E7EB] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-[#111827]">
+                FFmpeg エンコードオプション
+              </h3>
+              {executionMode === 'direct' && ffmpegCaps?.available && (
+                <span className="text-[11px] text-[#6B7280] font-mono">
+                  検出コーデック: {ffmpegCaps.encoders.join(', ')}
+                </span>
+              )}
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
-              <div className="min-w-0 flex-1">
-                <p
-                  className="text-[11px] font-mono text-[#6B7280] truncate"
-                  title={vfPreview}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              {/* Video Codec */}
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="font-medium text-[#4B5563]">
+                  映像コーデック（-c:v）
+                </span>
+                <select
+                  value={videoCodec}
+                  disabled={isCreating}
+                  onChange={(e) =>
+                    setVideoCodec(e.target.value as VideoCodecOption)
+                  }
+                  className="px-2.5 py-1.5 text-xs bg-white border border-[#D1D5DB] rounded-lg text-[#111827] focus:border-[#0F8A5F] focus:outline-none"
                 >
-                  FFmpeg フィルター: {vfPreview}
-                </p>
-              </div>
+                  {VIDEO_CODEC_OPTIONS.map((c) => {
+                    const unsupportedInDirect =
+                      executionMode === 'direct' &&
+                      ffmpegCaps?.available &&
+                      !ffmpegCaps.encoders.includes(c.id);
+                    return (
+                      <option
+                        key={c.id}
+                        value={c.id}
+                        disabled={Boolean(unsupportedInDirect)}
+                      >
+                        {c.label}
+                        {unsupportedInDirect ? '（この環境では未対応）' : ''}
+                      </option>
+                    );
+                  })}
+                </select>
+              </label>
+
+              {/* Preset */}
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="font-medium text-[#4B5563]">
+                  エンコード速度（-preset）
+                </span>
+                <select
+                  value={preset}
+                  disabled={isCreating || !isPresetSupported}
+                  onChange={(e) =>
+                    setPreset(e.target.value as VideoPresetOption)
+                  }
+                  className="px-2.5 py-1.5 text-xs bg-white border border-[#D1D5DB] rounded-lg text-[#111827] focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6] disabled:text-[#9CA3AF]"
+                >
+                  {VIDEO_PRESET_OPTIONS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {/* CRF Quality */}
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="font-medium text-[#4B5563] flex items-center justify-between">
+                  <span>画質 CRF（低いほど高画質）</span>
+                  <span className="font-mono tabular-nums text-[#111827]">
+                    {crf}
+                  </span>
+                </span>
+                <div className="flex items-center gap-2 h-[30px]">
+                  <input
+                    type="range"
+                    min={15}
+                    max={35}
+                    step={1}
+                    value={crf}
+                    disabled={isCreating}
+                    onChange={(e) => setCrf(Number.parseInt(e.target.value, 10))}
+                    className="flex-1 accent-[#0F8A5F]"
+                  />
+                  <span className="text-[11px] text-[#6B7280] whitespace-nowrap">
+                    {crf <= 19 ? '高画質' : crf <= 25 ? '標準' : '軽量'}
+                  </span>
+                </div>
+              </label>
+
+              {/* Frame Rate */}
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="font-medium text-[#4B5563]">
+                  フレームレート（FPS）
+                </span>
+                <select
+                  value={fps}
+                  disabled={isCreating}
+                  onChange={(e) => setFps(e.target.value as VideoFpsOption)}
+                  className="px-2.5 py-1.5 text-xs bg-white border border-[#D1D5DB] rounded-lg text-[#111827] focus:border-[#0F8A5F] focus:outline-none"
+                >
+                  {VIDEO_FPS_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {/* Audio Bitrate */}
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="font-medium text-[#4B5563]">
+                  音声ビットレート（AAC -b:a）
+                </span>
+                <select
+                  value={audioBitrate}
+                  disabled={isCreating}
+                  onChange={(e) =>
+                    setAudioBitrate(e.target.value as AudioBitrateOption)
+                  }
+                  className="px-2.5 py-1.5 text-xs bg-white border border-[#D1D5DB] rounded-lg text-[#111827] focus:border-[#0F8A5F] focus:outline-none"
+                >
+                  {AUDIO_BITRATE_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {/* Tune */}
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="font-medium text-[#4B5563]">
+                  チューン（-tune / CPU向け）
+                </span>
+                <select
+                  value={tune}
+                  disabled={isCreating || !isTuneSupported}
+                  onChange={(e) => setTune(e.target.value as VideoTuneOption)}
+                  className="px-2.5 py-1.5 text-xs bg-white border border-[#D1D5DB] rounded-lg text-[#111827] focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6] disabled:text-[#9CA3AF]"
+                >
+                  {VIDEO_TUNE_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <label className="inline-flex items-center gap-2 text-xs text-[#4B5563] select-none cursor-pointer pt-1">
+              <input
+                type="checkbox"
+                checked={faststart}
+                disabled={isCreating}
+                onChange={(e) => setFaststart(e.target.checked)}
+                className="rounded border-[#D1D5DB] accent-[#0F8A5F]"
+              />
+              <span>
+                Web 再生向けに最適化（<code className="font-mono">-movflags +faststart</code>）
+              </span>
+            </label>
+          </div>
+
+          {/* Action Area: Direct Execution vs Local PC Command Generator */}
+          {executionMode === 'direct' ? (
+            <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
+              <p className="text-xs text-[#6B7280] leading-relaxed">
+                選択中の設定（<code className="font-mono text-[#374151]">{videoCodec}</code> / <code className="font-mono text-[#374151]">{preset}</code> / CRF <code className="font-mono text-[#374151]">{crf}</code> / AAC <code className="font-mono text-[#374151]">{audioBitrate}</code>）で MP4 を直接生成します。
+              </p>
 
               <div className="flex items-center gap-2 shrink-0">
                 {isCreating ? (
@@ -727,7 +1290,7 @@ export function VideoCreatorWorkspace({
                 ) : (
                   <button
                     type="button"
-                    disabled={!allFilesReady}
+                    disabled={!allFilesReady || ffmpegCaps?.available === false}
                     onClick={() => void handleCreateVideo()}
                     className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-[#0F8A5F] hover:bg-[#0B6E4B] disabled:opacity-45 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap"
                   >
@@ -737,7 +1300,95 @@ export function VideoCreatorWorkspace({
                 )}
               </div>
             </div>
-          </div>
+          ) : (
+            <div className="p-4 rounded-xl border border-[#E5E7EB] bg-white space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Terminal className="w-4 h-4 text-[#0F8A5F]" aria-hidden="true" />
+                  <span className="text-xs font-semibold text-[#111827]">
+                    ローカル PC 実行用 FFmpeg コマンド
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="コマンド対象シェル"
+                    className="inline-flex rounded-lg border border-[#D1D5DB] bg-[#F9FAFB] p-0.5 ml-1"
+                  >
+                    {(
+                      [
+                        { id: 'powershell', label: 'Windows (PowerShell)' },
+                        { id: 'cmd', label: 'Windows (CMD)' },
+                        { id: 'posix', label: 'macOS / Linux' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setLocalShell(opt.id)}
+                        className={`px-2 py-0.5 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap ${
+                          localShell === opt.id
+                            ? 'bg-[#0F8A5F] text-white'
+                            : 'text-[#6B7280] hover:text-[#111827]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {subtitleRawText && (
+                    <button
+                      type="button"
+                      onClick={handleDownloadWrappedSrt}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#374151] bg-white border border-[#D1D5DB] rounded-lg hover:bg-[#F3F4F6] transition-colors whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>自動改行済み SRT を保存（1行 {effectiveMaxChars}文字）</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyLocalCommand()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-[#0F8A5F] hover:bg-[#0B6E4B] rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    {copiedLocalCmd ? (
+                      <>
+                        <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>コピーしました</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>コマンドをコピー</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <pre className="p-3.5 rounded-lg bg-[#111827] text-[#F9FAFB] text-xs font-mono leading-relaxed overflow-x-auto whitespace-pre-wrap break-all">
+                {localFfmpegCommand}
+              </pre>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#6B7280]">
+                <span>
+                  音声・背景画像・SRT ファイルを同じフォルダに置いてターミナルから実行してください。
+                </span>
+                {subtitleFile && (
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={useWrappedSrtInCommand}
+                      onChange={(e) => setUseWrappedSrtInCommand(e.target.checked)}
+                      className="rounded border-[#D1D5DB] accent-[#0F8A5F]"
+                    />
+                    <span>自動改行済みファイル名（{wrappedSrtFilename}）を使用</span>
+                  </label>
+                )}
+              </div>
+            </div>
+          )}
 
           {errorMessage && (
             <div
@@ -748,7 +1399,7 @@ export function VideoCreatorWorkspace({
                 className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5"
                 aria-hidden="true"
               />
-              <p className="leading-relaxed break-words">{errorMessage}</p>
+              <p className="leading-relaxed break-words whitespace-pre-wrap">{errorMessage}</p>
             </div>
           )}
         </div>
@@ -790,6 +1441,34 @@ export function VideoCreatorWorkspace({
               className="max-w-full max-h-[480px] rounded-lg"
             />
           </div>
+
+          {executedCommand && (
+            <div className="px-6 py-3 bg-[#F9FAFB] border-t border-[#E5E7EB] flex items-center justify-between gap-3">
+              <p
+                className="text-[11px] font-mono text-[#4B5563] truncate"
+                title={executedCommand}
+              >
+                実行コマンド: {executedCommand}
+              </p>
+              <button
+                type="button"
+                onClick={() => void handleCopyExecutedCommand()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-[#374151] bg-white border border-[#D1D5DB] rounded-md hover:bg-[#F3F4F6] shrink-0 whitespace-nowrap"
+              >
+                {copiedExecutedCmd ? (
+                  <>
+                    <Check className="w-3 h-3 text-[#0F8A5F]" aria-hidden="true" />
+                    <span>コピー済み</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3 h-3" aria-hidden="true" />
+                    <span>コピー</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
         </section>
       )}
     </div>

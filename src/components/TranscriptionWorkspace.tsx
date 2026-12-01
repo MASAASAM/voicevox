@@ -10,20 +10,27 @@ import {
   AlertCircle,
   ArrowRight,
   Check,
+  CheckCircle2,
   Copy,
   Download,
   FileAudio,
   FileUp,
   Film,
   Loader2,
+  RefreshCw,
   Square,
   Trash2,
   X,
 } from 'lucide-react';
 import {
   detectSelectedAudioKind,
+  fetchTranscriptionEngines,
   transcribeAudioFile,
+  type TranscribeEngine,
   type TranscribeFormat,
+  type TranscriptionEnginesStatus,
+  type WhisperLanguage,
+  type WhisperModel,
 } from '../services/transcriptionApi';
 import { triggerBrowserDownload } from '../services/voicevoxApi';
 
@@ -31,6 +38,21 @@ interface TranscriptionWorkspaceProps {
   onSendToSynthesis: (text: string) => void;
   onSendToVideo?: (payload: { audioFile: File | null; srtFile: File }) => void;
 }
+
+const WHISPER_MODELS: { id: WhisperModel; label: string }[] = [
+  { id: 'tiny', label: 'tiny（最速）' },
+  { id: 'base', label: 'base（軽量）' },
+  { id: 'small', label: 'small（標準）' },
+  { id: 'medium', label: 'medium（高精度）' },
+  { id: 'large-v3', label: 'large-v3（最高精度）' },
+  { id: 'turbo', label: 'turbo（高速・高精度）' },
+];
+
+const WHISPER_LANGUAGES: { id: WhisperLanguage; label: string }[] = [
+  { id: 'ja', label: '日本語 (ja)' },
+  { id: 'en', label: '英語 (en)' },
+  { id: 'auto', label: '自動判定' },
+];
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -55,8 +77,14 @@ export function TranscriptionWorkspace({
   const [audioDuration, setAudioDuration] = useState<number | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
-  const [format, setFormat] = useState<TranscribeFormat>('plain');
-  const [diarize, setDiarize] = useState(false);
+  const [engine, setEngine] = useState<TranscribeEngine>('whisper');
+  const [engineStatus, setEngineStatus] =
+    useState<TranscriptionEnginesStatus | null>(null);
+  const [checkingEngines, setCheckingEngines] = useState(false);
+
+  const [whisperModel, setWhisperModel] = useState<WhisperModel>('small');
+  const [whisperLanguage, setWhisperLanguage] = useState<WhisperLanguage>('ja');
+  const [format, setFormat] = useState<TranscribeFormat>('srt');
 
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [phase, setPhase] = useState<'compressing' | 'transcribing' | null>(null);
@@ -73,7 +101,20 @@ export function TranscriptionWorkspace({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
+  const checkEngines = async (refresh = false) => {
+    setCheckingEngines(true);
+    try {
+      const status = await fetchTranscriptionEngines(refresh);
+      setEngineStatus(status);
+    } catch {
+      // ignore probe failure
+    } finally {
+      setCheckingEngines(false);
+    }
+  };
+
   useEffect(() => {
+    void checkEngines(false);
     return () => {
       abortRef.current?.abort();
     };
@@ -169,7 +210,13 @@ export function TranscriptionWorkspace({
     try {
       const result = await transcribeAudioFile(
         selectedFile,
-        { format, diarize },
+        {
+          engine,
+          format,
+          diarize: false,
+          whisperModel,
+          language: whisperLanguage,
+        },
         (nextPhase) => setPhase(nextPhase),
         controller.signal
       );
@@ -282,7 +329,7 @@ export function TranscriptionWorkspace({
           文字起こし
         </h1>
         <p className="text-sm text-[#6B7280]">
-          WAV または MP3 音声ファイルを読み込み、テキストへ書き起こします。書き起こしたテキストはそのまま「音声作成」へ送ることもできます。
+          WAV または MP3 音声ファイルを読み込み、PC にインストール済みの Whisper（または Gemini API）でテキスト・SRT 字幕へ書き起こします。
         </p>
       </div>
 
@@ -334,7 +381,7 @@ export function TranscriptionWorkspace({
                 WAV / MP3 ファイルをここにドラッグ＆ドロップ
               </p>
               <p className="text-xs text-[#6B7280] mt-1">
-                またはクリックしてファイルを選択（15MB超の WAV は自動的に圧縮して送信します）
+                またはクリックしてファイルを選択（ローカル Whisper は最大 100MB まで対応）
               </p>
             </div>
           ) : (
@@ -402,53 +449,160 @@ export function TranscriptionWorkspace({
             </div>
           )}
 
-          {/* Options Row */}
-          <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-[#F3F4F6]">
-            <div className="flex flex-wrap items-center gap-4">
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-medium text-[#4B5563] whitespace-nowrap">
-                  出力形式:
-                </span>
-                <div
-                  role="group"
-                  aria-label="文字起こし出力形式"
-                  className="inline-flex rounded-lg border border-[#D1D5DB] bg-[#F9FAFB] p-0.5"
-                >
-                  {(
-                    [
-                      { id: 'plain', label: '通常テキスト' },
-                      { id: 'lines', label: '1文ごとに改行' },
-                      { id: 'timestamps', label: 'タイムスタンプ付き' },
-                      { id: 'srt', label: 'SRT字幕 (.srt)' },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      disabled={isTranscribing}
-                      onClick={() => setFormat(opt.id)}
-                      className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap disabled:opacity-50 ${
-                        format === opt.id
-                          ? 'bg-white text-[#111827] shadow-xs'
-                          : 'text-[#6B7280] hover:text-[#111827]'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
+          {/* Engine & Whisper Settings Row */}
+          <div className="pt-3 border-t border-[#F3F4F6] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center gap-4">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-medium text-[#4B5563] whitespace-nowrap">
+                    エンジン:
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="文字起こしエンジン"
+                    className="inline-flex rounded-lg border border-[#D1D5DB] bg-[#F9FAFB] p-0.5"
+                  >
+                    {(
+                      [
+                        { id: 'whisper', label: 'ローカル Whisper（API不要）' },
+                        { id: 'gemini', label: 'Gemini API' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={isTranscribing}
+                        onClick={() => {
+                          setEngine(opt.id);
+                          setErrorMessage(null);
+                        }}
+                        className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap disabled:opacity-50 ${
+                          engine === opt.id
+                            ? 'bg-[#0F8A5F] text-white'
+                            : 'text-[#6B7280] hover:text-[#111827]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
+
+                {engine === 'whisper' && (
+                  <>
+                    <label className="inline-flex items-center gap-1.5 text-xs font-medium text-[#4B5563] whitespace-nowrap">
+                      <span>モデル:</span>
+                      <select
+                        value={whisperModel}
+                        disabled={isTranscribing}
+                        onChange={(e) =>
+                          setWhisperModel(e.target.value as WhisperModel)
+                        }
+                        className="px-2.5 py-1 text-xs bg-white border border-[#D1D5DB] rounded-lg text-[#111827] focus:border-[#0F8A5F] focus:outline-none"
+                      >
+                        {WHISPER_MODELS.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="inline-flex items-center gap-1.5 text-xs font-medium text-[#4B5563] whitespace-nowrap">
+                      <span>言語:</span>
+                      <select
+                        value={whisperLanguage}
+                        disabled={isTranscribing}
+                        onChange={(e) =>
+                          setWhisperLanguage(e.target.value as WhisperLanguage)
+                        }
+                        className="px-2.5 py-1 text-xs bg-white border border-[#D1D5DB] rounded-lg text-[#111827] focus:border-[#0F8A5F] focus:outline-none"
+                      >
+                        {WHISPER_LANGUAGES.map((lang) => (
+                          <option key={lang.id} value={lang.id}>
+                            {lang.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </>
+                )}
               </div>
 
-              <label className="inline-flex items-center gap-2 text-xs font-medium text-[#374151] cursor-pointer select-none whitespace-nowrap">
-                <input
-                  type="checkbox"
-                  checked={diarize}
-                  disabled={isTranscribing}
-                  onChange={(e) => setDiarize(e.target.checked)}
-                  className="w-3.5 h-3.5 rounded border-[#D1D5DB] text-[#0F8A5F] focus:ring-[#0F8A5F]"
-                />
-                <span>話者を区別して出力</span>
-              </label>
+              {engine === 'whisper' && engineStatus && (
+                <div className="flex items-center gap-2 text-xs">
+                  {engineStatus.whisperAvailable ? (
+                    <span className="inline-flex items-center gap-1 text-[#16A34A] whitespace-nowrap">
+                      <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>
+                        利用可能（<code className="font-mono">{engineStatus.whisperCommand}</code>）
+                      </span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 text-[#B45309] whitespace-nowrap">
+                      <AlertCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>このサーバーには未導入</span>
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void checkEngines(true)}
+                    disabled={checkingEngines || isTranscribing}
+                    aria-label="Whisper 導入状態を再確認"
+                    className="p-1 text-[#6B7280] hover:text-[#111827] disabled:opacity-40 rounded"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${checkingEngines ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {engine === 'whisper' &&
+              engineStatus &&
+              !engineStatus.whisperAvailable && (
+                <p className="text-xs text-[#6B7280] leading-relaxed">
+                  ローカル PC で <code className="font-mono text-[#374151]">pip install openai-whisper</code> を導入して本アプリを起動すると、API キー不要でそのまま実行できます（このクラウド画面上でお試しになる場合は「Gemini API」を選択してください）。
+                </p>
+              )}
+          </div>
+
+          {/* Output Format & Execute Row */}
+          <div className="flex flex-wrap items-center justify-between gap-4 pt-3 border-t border-[#F3F4F6]">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium text-[#4B5563] whitespace-nowrap">
+                出力形式:
+              </span>
+              <div
+                role="group"
+                aria-label="文字起こし出力形式"
+                className="inline-flex rounded-lg border border-[#D1D5DB] bg-[#F9FAFB] p-0.5"
+              >
+                {(
+                  [
+                    { id: 'plain', label: '通常テキスト' },
+                    { id: 'lines', label: '1文ごとに改行' },
+                    { id: 'timestamps', label: 'タイムスタンプ付き' },
+                    { id: 'srt', label: 'SRT字幕 (.srt)' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={isTranscribing}
+                    onClick={() => setFormat(opt.id)}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap disabled:opacity-50 ${
+                      format === opt.id
+                        ? 'bg-[#0F8A5F] text-white'
+                        : 'text-[#6B7280] hover:text-[#111827]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
@@ -462,7 +616,9 @@ export function TranscriptionWorkspace({
                     <span>
                       {phase === 'compressing'
                         ? '大容量 WAV を圧縮中...'
-                        : '文字起こしを実行中...'}
+                        : engine === 'whisper'
+                          ? 'ローカル Whisper で文字起こし中...'
+                          : '文字起こしを実行中...'}
                     </span>
                   </span>
                   <button
@@ -497,7 +653,7 @@ export function TranscriptionWorkspace({
                 className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5"
                 aria-hidden="true"
               />
-              <p className="leading-relaxed">{errorMessage}</p>
+              <p className="leading-relaxed whitespace-pre-wrap">{errorMessage}</p>
             </div>
           )}
 

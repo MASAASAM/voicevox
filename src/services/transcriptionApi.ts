@@ -1,10 +1,22 @@
 import { convertWavBlobToMp3 } from './voicevoxApi';
 
 export type TranscribeFormat = 'plain' | 'lines' | 'timestamps' | 'srt';
+export type TranscribeEngine = 'whisper' | 'gemini';
+export type WhisperModel =
+  | 'tiny'
+  | 'base'
+  | 'small'
+  | 'medium'
+  | 'large-v3'
+  | 'turbo';
+export type WhisperLanguage = 'ja' | 'en' | 'auto';
 
 export interface TranscribeOptions {
+  engine: TranscribeEngine;
   format: TranscribeFormat;
-  diarize: boolean;
+  diarize?: boolean;
+  whisperModel?: WhisperModel;
+  language?: WhisperLanguage;
 }
 
 export interface TranscribeResult {
@@ -14,8 +26,39 @@ export interface TranscribeResult {
   compressedFromWav: boolean;
 }
 
-const MAX_UPLOAD_BYTES = 19.5 * 1024 * 1024;
-const AUTO_COMPRESS_WAV_THRESHOLD_BYTES = 15 * 1024 * 1024;
+export interface TranscriptionEnginesStatus {
+  whisperAvailable: boolean;
+  whisperCommand: string | null;
+  geminiConfigured: boolean;
+}
+
+const GEMINI_MAX_UPLOAD_BYTES = 19.5 * 1024 * 1024;
+const GEMINI_AUTO_COMPRESS_WAV_THRESHOLD_BYTES = 15 * 1024 * 1024;
+const WHISPER_MAX_UPLOAD_BYTES = 99 * 1024 * 1024;
+
+export async function fetchTranscriptionEngines(
+  refresh = false,
+  signal?: AbortSignal
+): Promise<TranscriptionEnginesStatus> {
+  const url = refresh
+    ? '/api/transcribe/engines?refresh=true'
+    : '/api/transcribe/engines';
+  const res = await fetch(url, { cache: 'no-store', signal });
+  if (!res.ok) {
+    return {
+      whisperAvailable: false,
+      whisperCommand: null,
+      geminiConfigured: false,
+    };
+  }
+  const data = (await res.json()) as Partial<TranscriptionEnginesStatus>;
+  return {
+    whisperAvailable: Boolean(data.whisperAvailable),
+    whisperCommand:
+      typeof data.whisperCommand === 'string' ? data.whisperCommand : null,
+    geminiConfigured: Boolean(data.geminiConfigured),
+  };
+}
 
 export function detectSelectedAudioKind(file: File): 'wav' | 'mp3' | null {
   const lowerName = file.name.toLowerCase();
@@ -55,29 +98,42 @@ export async function transcribeAudioFile(
     kind === 'wav' ? 'audio/wav' : 'audio/mp3';
   let compressedFromWav = false;
 
-  // Large uncompressed WAV files are automatically encoded to compact MP3 in-browser
-  if (kind === 'wav' && file.size > AUTO_COMPRESS_WAV_THRESHOLD_BYTES) {
-    onPhaseChange?.('compressing');
-    if (signal?.aborted) {
-      throw new DOMException('Aborted', 'AbortError');
+  if (options.engine === 'gemini') {
+    // Large uncompressed WAV files are automatically encoded to compact MP3 in-browser for Gemini API
+    if (kind === 'wav' && file.size > GEMINI_AUTO_COMPRESS_WAV_THRESHOLD_BYTES) {
+      onPhaseChange?.('compressing');
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      uploadBlob = await convertWavBlobToMp3(file, 128);
+      contentType = 'audio/mp3';
+      compressedFromWav = true;
     }
-    uploadBlob = await convertWavBlobToMp3(file, 128);
-    contentType = 'audio/mp3';
-    compressedFromWav = true;
-  }
 
-  if (uploadBlob.size > MAX_UPLOAD_BYTES) {
+    if (uploadBlob.size > GEMINI_MAX_UPLOAD_BYTES) {
+      throw new Error(
+        '音声ファイルが上限（約20MB）を超えています。ファイルを短く分割するか、ビットレートを下げた MP3 ファイルでお試しください。'
+      );
+    }
+  } else if (uploadBlob.size > WHISPER_MAX_UPLOAD_BYTES) {
     throw new Error(
-      '音声ファイルが上限（約20MB）を超えています。ファイルを短く分割するか、ビットレートを下げた MP3 ファイルでお試しください。'
+      '音声ファイルが上限（約100MB）を超えています。MP3 形式へ変換するか、ファイルを分割してお試しください。'
     );
   }
 
   onPhaseChange?.('transcribing');
 
   const params = new URLSearchParams({
+    engine: options.engine,
     format: options.format,
-    diarize: options.diarize ? 'true' : 'false',
   });
+
+  if (options.engine === 'whisper') {
+    params.set('whisperModel', options.whisperModel ?? 'small');
+    params.set('language', options.language ?? 'ja');
+  } else {
+    params.set('diarize', options.diarize ? 'true' : 'false');
+  }
 
   const res = await fetch(`/api/transcribe?${params.toString()}`, {
     method: 'POST',
@@ -88,7 +144,12 @@ export async function transcribeAudioFile(
     signal,
   });
 
-  let data: { text?: string; mimeType?: 'audio/wav' | 'audio/mp3'; bytes?: number; error?: string };
+  let data: {
+    text?: string;
+    mimeType?: 'audio/wav' | 'audio/mp3';
+    bytes?: number;
+    error?: string;
+  };
   try {
     data = await res.json();
   } catch {
