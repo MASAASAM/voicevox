@@ -369,7 +369,7 @@ export function buildAudioFilename(
   const safeText = sanitizeFilenameSegment(text, 60);
   const safeSpeaker = sanitizeFilenameSegment(speakerName, 40);
   const timestamp = formatTimestampYYYYMMDDHHmmss(receivedAt);
-  return `${safeText}${separator}${safeSpeaker}${separator}${timestamp}.wav`;
+  return `${timestamp}${separator}${safeText}${separator}${safeSpeaker}.wav`;
 }
 
 export function triggerBrowserDownload(blobUrl: string, filename: string): void {
