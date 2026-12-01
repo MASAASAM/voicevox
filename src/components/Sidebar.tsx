@@ -16,6 +16,7 @@ interface SidebarProps {
   baseUrl: string;
   onReconnect: (nextUrl: string) => void;
   connectionState: ConnectionState;
+  viaProxy: boolean;
   apiCount: number;
   speakerCount: number;
   styleCount: number;
@@ -28,6 +29,7 @@ export function Sidebar({
   baseUrl,
   onReconnect,
   connectionState,
+  viaProxy,
   apiCount,
   speakerCount,
   styleCount,
@@ -109,7 +111,9 @@ export function Sidebar({
               {connectionState === 'connected' && (
                 <>
                   <CheckCircle2 className="w-3.5 h-3.5 text-[#16A34A]" aria-hidden="true" />
-                  <span className="text-[#16A34A]">接続済み</span>
+                  <span className="text-[#16A34A]">
+                    {viaProxy ? '接続済み (プロキシ)' : '接続済み'}
+                  </span>
                 </>
               )}
               {connectionState === 'connecting' && (
@@ -139,7 +143,7 @@ export function Sidebar({
               type="url"
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
-              placeholder="http://127.0.0.1:50021"
+              placeholder="http://127.0.0.1:50021 または https://...trycloudflare.com"
               className="w-full px-3 py-2 text-xs font-mono bg-[#F8F9FA] border border-[#E5E7EB] rounded-lg text-[#111827] placeholder:text-[#9CA3AF] focus:bg-white focus:border-[#0F8A5F] focus:outline-none transition-colors"
             />
             <button

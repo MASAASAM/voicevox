@@ -7,6 +7,8 @@ import type {
   FilenameSeparator,
   ResolvedEndpoints,
   Speaker,
+  SpeakerSlot,
+  SpeakerStyle,
   SynthesisJob,
   VoiceParams,
 } from './types/voicevox';
@@ -38,6 +40,12 @@ const DEFAULT_ENDPOINTS: ResolvedEndpoints = {
   synthesisPath: '/synthesis',
 };
 
+const INITIAL_SPEAKER_SLOTS: SpeakerSlot[] = [
+  { slotNumber: 1, speakerUuid: '', styleId: null },
+  { slotNumber: 2, speakerUuid: '', styleId: null },
+  { slotNumber: 3, speakerUuid: '', styleId: null },
+];
+
 const TAB_LABELS: Record<ActiveTab, string> = {
   synthesis: '音声作成',
   speakers: '話者・スタイル一覧',
@@ -53,15 +61,15 @@ export default function App() {
   const [baseUrl, setBaseUrl] = useState<string>(DEFAULT_VOICEVOX_URL);
   const [connectionState, setConnectionState] = useState<ConnectionState>('idle');
   const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [viaProxy, setViaProxy] = useState<boolean>(false);
   const [engineVersion, setEngineVersion] = useState<string>('');
 
   const [endpoints, setEndpoints] = useState<ApiEndpoint[]>([]);
   const [resolvedEndpoints, setResolvedEndpoints] =
     useState<ResolvedEndpoints>(DEFAULT_ENDPOINTS);
   const [speakers, setSpeakers] = useState<Speaker[]>([]);
-
-  const [selectedSpeakerUuid, setSelectedSpeakerUuid] = useState<string>('');
-  const [selectedStyleId, setSelectedStyleId] = useState<number | null>(null);
+  const [speakerSlots, setSpeakerSlots] =
+    useState<SpeakerSlot[]>(INITIAL_SPEAKER_SLOTS);
 
   const [textInput, setTextInput] = useState<string>('');
   const [filenameSeparator, setFilenameSeparator] =
@@ -98,11 +106,12 @@ export default function App() {
     setConnectionError(null);
 
     try {
-      // Step 1: Access http://127.0.0.1:50021/docs#/ and retrieve available APIs
+      // Step 1: Access /docs#/ and retrieve available APIs
       const discovery = await fetchAvailableApis(cleanUrl, controller.signal);
       setEndpoints(discovery.endpoints);
       setResolvedEndpoints(discovery.resolved);
       setEngineVersion(discovery.engineVersion);
+      setViaProxy(discovery.viaProxy);
 
       // Step 2: After API list retrieval, access /speakers to list speakers and styles
       const speakerList = await fetchSpeakers(
@@ -112,20 +121,36 @@ export default function App() {
       );
       setSpeakers(speakerList);
 
-      // Preserve selection if valid; otherwise default to first speaker & first style
-      setSelectedSpeakerUuid((prevUuid) => {
-        const existing = speakerList.find((s) => s.speaker_uuid === prevUuid);
-        const chosen = existing ?? speakerList[0];
-        if (!chosen) {
-          setSelectedStyleId(null);
-          return '';
-        }
-        setSelectedStyleId((prevStyleId) => {
-          const styleExists = chosen.styles.some((st) => st.id === prevStyleId);
-          return styleExists ? prevStyleId : (chosen.styles[0]?.id ?? null);
-        });
-        return chosen.speaker_uuid;
-      });
+      // Initialize all 3 speaker slots (preserve valid existing selections on reconnect)
+      setSpeakerSlots((prevSlots) =>
+        prevSlots.map((slot, index) => {
+          if (speakerList.length === 0) {
+            return { ...slot, speakerUuid: '', styleId: null };
+          }
+          // Preserve explicitly skipped slots 2/3 if already configured previously
+          const existingSpeaker = speakerList.find(
+            (s) => s.speaker_uuid === slot.speakerUuid
+          );
+          if (existingSpeaker) {
+            const styleValid = existingSpeaker.styles.some(
+              (st) => st.id === slot.styleId
+            );
+            return {
+              ...slot,
+              speakerUuid: existingSpeaker.speaker_uuid,
+              styleId: styleValid
+                ? slot.styleId
+                : (existingSpeaker.styles[0]?.id ?? null),
+            };
+          }
+          const defaultSpeaker = speakerList[index] ?? speakerList[0];
+          return {
+            ...slot,
+            speakerUuid: defaultSpeaker.speaker_uuid,
+            styleId: defaultSpeaker.styles[0]?.id ?? null,
+          };
+        })
+      );
 
       setConnectionState('connected');
     } catch (err) {
@@ -152,19 +177,44 @@ export default function App() {
     };
   }, [initializeEngine]);
 
-  const handleSpeakerChange = useCallback(
-    (uuid: string) => {
-      setSelectedSpeakerUuid(uuid);
+  const handleSlotSpeakerChange = useCallback(
+    (slotNumber: 1 | 2 | 3, uuid: string) => {
       const found = speakers.find((s) => s.speaker_uuid === uuid);
-      setSelectedStyleId(found?.styles[0]?.id ?? null);
+      setSpeakerSlots((prev) =>
+        prev.map((slot) =>
+          slot.slotNumber === slotNumber
+            ? {
+                ...slot,
+                speakerUuid: uuid,
+                styleId: found ? (found.styles[0]?.id ?? null) : null,
+              }
+            : slot
+        )
+      );
     },
     [speakers]
   );
 
-  const handleSelectSpeakerStyleFromDirectory = useCallback(
-    (uuid: string, styleId: number) => {
-      setSelectedSpeakerUuid(uuid);
-      setSelectedStyleId(styleId);
+  const handleSlotStyleChange = useCallback(
+    (slotNumber: 1 | 2 | 3, styleId: number) => {
+      setSpeakerSlots((prev) =>
+        prev.map((slot) =>
+          slot.slotNumber === slotNumber ? { ...slot, styleId } : slot
+        )
+      );
+    },
+    []
+  );
+
+  const handleSelectSpeakerStyleForSlot = useCallback(
+    (slotNumber: 1 | 2 | 3, uuid: string, styleId: number) => {
+      setSpeakerSlots((prev) =>
+        prev.map((slot) =>
+          slot.slotNumber === slotNumber
+            ? { ...slot, speakerUuid: uuid, styleId }
+            : slot
+        )
+      );
       setActiveTab('synthesis');
     },
     []
@@ -229,13 +279,26 @@ export default function App() {
   }, []);
 
   const handleSynthesize = useCallback(async () => {
-    const selectedSpeaker = speakers.find(
-      (s) => s.speaker_uuid === selectedSpeakerUuid
-    );
-    const selectedStyle = selectedSpeaker?.styles.find(
-      (st) => st.id === selectedStyleId
-    );
-    if (!selectedSpeaker || !selectedStyle) return;
+    const activeSlots: {
+      slotNumber: 1 | 2 | 3;
+      speaker: Speaker;
+      style: SpeakerStyle;
+    }[] = [];
+
+    for (const slot of speakerSlots) {
+      if (!slot.speakerUuid || slot.styleId === null) continue;
+      const speaker = speakers.find((s) => s.speaker_uuid === slot.speakerUuid);
+      const style = speaker?.styles.find((st) => st.id === slot.styleId);
+      if (speaker && style) {
+        activeSlots.push({
+          slotNumber: slot.slotNumber,
+          speaker,
+          style,
+        });
+      }
+    }
+
+    if (activeSlots.length === 0) return;
 
     const lines = textInput
       .split(/\r?\n/)
@@ -248,15 +311,19 @@ export default function App() {
     synthesisAbortRef.current = controller;
 
     const batchId = Date.now();
-    const newJobs: SynthesisJob[] = lines.map((line, index) => ({
-      id: `${batchId}-${index}`,
-      lineNumber: index + 1,
-      text: line,
-      speakerName: selectedSpeaker.name,
-      styleName: selectedStyle.name,
-      styleId: selectedStyle.id,
-      status: 'queued',
-    }));
+    const newJobs: SynthesisJob[] = lines.map((line, index) => {
+      const assigned = activeSlots[index % activeSlots.length];
+      return {
+        id: `${batchId}-${index}`,
+        lineNumber: index + 1,
+        slotNumber: assigned.slotNumber,
+        text: line,
+        speakerName: assigned.speaker.name,
+        styleName: assigned.style.name,
+        styleId: assigned.style.id,
+        status: 'queued',
+      };
+    });
 
     setJobs((prev) => [...newJobs, ...prev]);
     setIsGenerating(true);
@@ -284,7 +351,7 @@ export default function App() {
       setGenerationProgress({ current: i + 1, total: newJobs.length });
 
       try {
-        // Step A: Create AudioQuery from single line + speaker style
+        // Step A: Create AudioQuery from single line + assigned slot's speaker style
         updateJob(job.id, { status: 'querying' });
         const query = await createAudioQuery(
           baseUrl,
@@ -356,8 +423,7 @@ export default function App() {
     filenameSeparator,
     resolvedEndpoints.audioQueryPath,
     resolvedEndpoints.synthesisPath,
-    selectedSpeakerUuid,
-    selectedStyleId,
+    speakerSlots,
     speakers,
     textInput,
     voiceParams,
@@ -371,6 +437,7 @@ export default function App() {
         baseUrl={baseUrl}
         onReconnect={(nextUrl) => void initializeEngine(nextUrl)}
         connectionState={connectionState}
+        viaProxy={viaProxy}
         apiCount={endpoints.length}
         speakerCount={speakers.length}
         styleCount={totalStyles}
@@ -428,11 +495,11 @@ export default function App() {
               connectionState={connectionState}
               connectionError={connectionError}
               onRetryConnection={() => void initializeEngine(baseUrl)}
+              onConnectWithUrl={(nextUrl) => void initializeEngine(nextUrl)}
               speakers={speakers}
-              selectedSpeakerUuid={selectedSpeakerUuid}
-              selectedStyleId={selectedStyleId}
-              onSpeakerChange={handleSpeakerChange}
-              onStyleChange={setSelectedStyleId}
+              speakerSlots={speakerSlots}
+              onSlotSpeakerChange={handleSlotSpeakerChange}
+              onSlotStyleChange={handleSlotStyleChange}
               textInput={textInput}
               onTextChange={setTextInput}
               filenameSeparator={filenameSeparator}
@@ -458,9 +525,8 @@ export default function App() {
             <SpeakersDirectory
               speakers={speakers}
               connectionState={connectionState}
-              selectedSpeakerUuid={selectedSpeakerUuid}
-              selectedStyleId={selectedStyleId}
-              onSelectSpeakerStyle={handleSelectSpeakerStyleFromDirectory}
+              speakerSlots={speakerSlots}
+              onSelectSpeakerStyleForSlot={handleSelectSpeakerStyleForSlot}
             />
           )}
 

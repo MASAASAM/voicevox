@@ -23,13 +23,92 @@ export function getDocsUrl(baseUrl: string): string {
   return `${normalizeBaseUrl(baseUrl)}/docs#/`;
 }
 
+export function shouldUseServerProxy(baseUrl: string): boolean {
+  try {
+    const parsed = new URL(normalizeBaseUrl(baseUrl));
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host !== 'localhost' && host !== '127.0.0.1' && host !== '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+async function voicevoxFetch(
+  baseUrl: string,
+  endpointPath: string,
+  options: {
+    method: 'GET' | 'POST';
+    queryParams?: Record<string, string | number>;
+    payload?: unknown;
+    accept?: string;
+    signal?: AbortSignal;
+  }
+): Promise<Response> {
+  const cleanBase = normalizeBaseUrl(baseUrl);
+
+  if (shouldUseServerProxy(cleanBase)) {
+    const proxyRes = await fetch('/api/voicevox-proxy', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        targetBaseUrl: cleanBase,
+        endpointPath,
+        method: options.method,
+        queryParams: options.queryParams,
+        payload: options.payload,
+      }),
+      signal: options.signal,
+    });
+
+    if (!proxyRes.ok) {
+      const ct = proxyRes.headers.get('content-type') || '';
+      if (ct.includes('application/json')) {
+        const errData = (await proxyRes.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        if (errData?.error) {
+          throw new Error(errData.error);
+        }
+      }
+    }
+    return proxyRes;
+  }
+
+  const url = new URL(endpointPath, cleanBase);
+  if (options.queryParams) {
+    for (const [key, val] of Object.entries(options.queryParams)) {
+      url.searchParams.set(key, String(val));
+    }
+  }
+
+  const headers: Record<string, string> = {};
+  if (options.accept) {
+    headers.Accept = options.accept;
+  }
+  let body: string | undefined;
+  if (options.payload !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify(options.payload);
+  }
+
+  return fetch(url.toString(), {
+    method: options.method,
+    headers,
+    body,
+    signal: options.signal,
+  });
+}
+
 function classifyFetchError(error: unknown, targetUrl: string): Error {
   if (error instanceof DOMException && error.name === 'AbortError') {
     return new Error('処理がキャンセルされました。');
   }
   if (error instanceof TypeError) {
     return new Error(
-      `${targetUrl} に接続できませんでした。VOICEVOX Engine が起動しているか、および CORS 設定・ブラウザのローカルネットワークアクセス許可を確認してください。`
+      `${targetUrl} に接続できませんでした。VOICEVOX Engine の起動状態、またはブラウザのセキュリティ制限（Private Network Access / CORS）を確認してください。`
     );
   }
   if (error instanceof Error) {
@@ -44,6 +123,7 @@ export interface ApiDiscoveryResult {
   engineTitle: string;
   engineVersion: string;
   docsReachable: boolean;
+  viaProxy: boolean;
 }
 
 export async function fetchAvailableApis(
@@ -51,13 +131,13 @@ export async function fetchAvailableApis(
   signal?: AbortSignal
 ): Promise<ApiDiscoveryResult> {
   const cleanBase = normalizeBaseUrl(baseUrl);
-  const docsEndpoint = `${cleanBase}/docs`;
+  const viaProxy = shouldUseServerProxy(cleanBase);
   let openApiPath = '/openapi.json';
   let docsReachable = false;
 
-  // 1. Access http://127.0.0.1:50021/docs#/ (HTTP request targets /docs)
+  // 1. Access /docs#/ (HTTP request targets /docs)
   try {
-    const docsRes = await fetch(docsEndpoint, {
+    const docsRes = await voicevoxFetch(cleanBase, '/docs', {
       method: 'GET',
       signal,
     });
@@ -66,7 +146,10 @@ export async function fetchAvailableApis(
       const html = await docsRes.text();
       const match = html.match(/url:\s*['"]([^'"]+\.json)['"]/i);
       if (match && match[1]) {
-        openApiPath = match[1].startsWith('/') ? match[1] : `/${match[1]}`;
+        const candidate = match[1].startsWith('/') ? match[1] : `/${match[1]}`;
+        if (candidate === '/openapi.json') {
+          openApiPath = candidate;
+        }
       }
     }
   } catch (err) {
@@ -74,7 +157,6 @@ export async function fetchAvailableApis(
   }
 
   // 2. Fetch OpenAPI specification referenced by /docs#/ to enumerate all available APIs
-  const openApiUrl = `${cleanBase}${openApiPath}`;
   let openApiJson: {
     info?: { title?: string; version?: string };
     paths?: Record<
@@ -91,9 +173,9 @@ export async function fetchAvailableApis(
   };
 
   try {
-    const specRes = await fetch(openApiUrl, {
+    const specRes = await voicevoxFetch(cleanBase, openApiPath, {
       method: 'GET',
-      headers: { Accept: 'application/json' },
+      accept: 'application/json',
       signal,
     });
     if (!specRes.ok) {
@@ -101,7 +183,7 @@ export async function fetchAvailableApis(
     }
     openApiJson = await specRes.json();
   } catch (err) {
-    throw classifyFetchError(err, openApiUrl);
+    throw classifyFetchError(err, `${cleanBase}${openApiPath}`);
   }
 
   const pathsObj = openApiJson.paths ?? {};
@@ -144,6 +226,7 @@ export async function fetchAvailableApis(
     engineTitle: openApiJson.info?.title ?? 'VOICEVOX Engine',
     engineVersion: openApiJson.info?.version ?? '',
     docsReachable,
+    viaProxy,
   };
 }
 
@@ -153,12 +236,11 @@ export async function fetchSpeakers(
   signal?: AbortSignal
 ): Promise<Speaker[]> {
   const cleanBase = normalizeBaseUrl(baseUrl);
-  const url = `${cleanBase}${speakersPath}`;
 
   try {
-    const res = await fetch(url, {
+    const res = await voicevoxFetch(cleanBase, speakersPath, {
       method: 'GET',
-      headers: { Accept: 'application/json' },
+      accept: 'application/json',
       signal,
     });
     if (!res.ok) {
@@ -170,7 +252,7 @@ export async function fetchSpeakers(
     }
     return data as Speaker[];
   } catch (err) {
-    throw classifyFetchError(err, url);
+    throw classifyFetchError(err, `${cleanBase}${speakersPath}`);
   }
 }
 
@@ -182,11 +264,6 @@ export async function createAudioQuery(
   signal?: AbortSignal
 ): Promise<AudioQuery> {
   const cleanBase = normalizeBaseUrl(baseUrl);
-  const params = new URLSearchParams({
-    text,
-    speaker: String(styleId),
-  });
-
   const attemptPaths = [
     audioQueryPath,
     audioQueryPath === '/audio_query' ? '/audio/query' : '/audio_query',
@@ -196,11 +273,11 @@ export async function createAudioQuery(
 
   for (let i = 0; i < attemptPaths.length; i++) {
     const path = attemptPaths[i];
-    const url = `${cleanBase}${path}?${params.toString()}`;
     try {
-      const res = await fetch(url, {
+      const res = await voicevoxFetch(cleanBase, path, {
         method: 'POST',
-        headers: { Accept: 'application/json' },
+        queryParams: { text, speaker: styleId },
+        accept: 'application/json',
         signal,
       });
 
@@ -217,7 +294,7 @@ export async function createAudioQuery(
 
       return (await res.json()) as AudioQuery;
     } catch (err) {
-      lastError = classifyFetchError(err, url);
+      lastError = classifyFetchError(err, `${cleanBase}${path}`);
       if (err instanceof DOMException && err.name === 'AbortError') {
         throw lastError;
       }
@@ -238,19 +315,13 @@ export async function synthesizeAudio(
   signal?: AbortSignal
 ): Promise<{ blob: Blob; receivedAt: Date }> {
   const cleanBase = normalizeBaseUrl(baseUrl);
-  const params = new URLSearchParams({
-    speaker: String(styleId),
-  });
-  const url = `${cleanBase}${synthesisPath}?${params.toString()}`;
 
   try {
-    const res = await fetch(url, {
+    const res = await voicevoxFetch(cleanBase, synthesisPath, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'audio/wav',
-      },
-      body: JSON.stringify(query),
+      queryParams: { speaker: styleId },
+      payload: query,
+      accept: 'audio/wav',
       signal,
     });
 
@@ -265,7 +336,7 @@ export async function synthesizeAudio(
     const receivedAt = new Date();
     return { blob, receivedAt };
   } catch (err) {
-    throw classifyFetchError(err, url);
+    throw classifyFetchError(err, `${cleanBase}${synthesisPath}`);
   }
 }
 
@@ -309,4 +380,81 @@ export function triggerBrowserDownload(blobUrl: string, filename: string): void 
   document.body.appendChild(anchor);
   anchor.click();
   document.body.removeChild(anchor);
+}
+
+export function downloadLocalBridgeScript(allowedOrigin: string): void {
+  const safeOrigin = allowedOrigin.replace(/['"\\]/g, '');
+  const scriptContent = `// VOICEVOX Local CORS & Private Network Access Bridge
+// 使い方: node voicevox-bridge.mjs
+// VOICEVOX Engine (http://127.0.0.1:50021) へのリクエストを http://127.0.0.1:50022 で中継します。
+
+import http from 'node:http';
+
+const LISTEN_HOST = '127.0.0.1';
+const LISTEN_PORT = 50022;
+const TARGET_BASE = 'http://127.0.0.1:50021';
+const ALLOWED_ORIGINS = new Set([
+  '${safeOrigin}',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+]);
+
+function setCorsHeaders(req, res) {
+  const origin = req.headers.origin;
+  if (origin && ALLOWED_ORIGINS.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
+  res.setHeader('Access-Control-Allow-Private-Network', 'true');
+}
+
+const server = http.createServer(async (req, res) => {
+  setCorsHeaders(req, res);
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  try {
+    const chunks = [];
+    for await (const chunk of req) {
+      chunks.push(chunk);
+    }
+    const body = chunks.length > 0 ? Buffer.concat(chunks) : undefined;
+    const upstreamUrl = new URL(req.url || '/', TARGET_BASE);
+    const headers = {};
+    if (req.headers['content-type']) headers['Content-Type'] = req.headers['content-type'];
+    if (req.headers['accept']) headers['Accept'] = req.headers['accept'];
+
+    const upstream = await fetch(upstreamUrl, {
+      method: req.method,
+      headers,
+      body: req.method === 'GET' || req.method === 'HEAD' ? undefined : body,
+    });
+
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    res.writeHead(upstream.status, {
+      'Content-Type': upstream.headers.get('content-type') || 'application/octet-stream',
+    });
+    res.end(buf);
+  } catch (err) {
+    res.writeHead(502, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: String(err) }));
+  }
+});
+
+server.listen(LISTEN_PORT, LISTEN_HOST, () => {
+  console.log(\`VOICEVOX Bridge running at http://\${LISTEN_HOST}:\${LISTEN_PORT} -> \${TARGET_BASE}\`);
+  console.log('Allowed origin:', '${safeOrigin}');
+});
+`;
+
+  const blob = new Blob([scriptContent], { type: 'text/javascript;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  triggerBrowserDownload(url, 'voicevox-bridge.mjs');
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

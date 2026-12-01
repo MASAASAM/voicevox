@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import {
   Play,
   Square,
@@ -14,26 +14,35 @@ import {
   Clock,
   XCircle,
   RefreshCw,
+  Copy,
+  Check,
+  Terminal,
+  Link2,
 } from 'lucide-react';
 import type {
   ConnectionState,
   FilenameSeparator,
   ResolvedEndpoints,
   Speaker,
+  SpeakerSlot,
+  SpeakerStyle,
   SynthesisJob,
   VoiceParams,
 } from '../types/voicevox';
-import { buildAudioFilename } from '../services/voicevoxApi';
+import {
+  buildAudioFilename,
+  downloadLocalBridgeScript,
+} from '../services/voicevoxApi';
 
 interface SynthesisWorkspaceProps {
   connectionState: ConnectionState;
   connectionError: string | null;
   onRetryConnection: () => void;
+  onConnectWithUrl: (url: string) => void;
   speakers: Speaker[];
-  selectedSpeakerUuid: string;
-  selectedStyleId: number | null;
-  onSpeakerChange: (uuid: string) => void;
-  onStyleChange: (styleId: number) => void;
+  speakerSlots: SpeakerSlot[];
+  onSlotSpeakerChange: (slotNumber: 1 | 2 | 3, uuid: string) => void;
+  onSlotStyleChange: (slotNumber: 1 | 2 | 3, styleId: number) => void;
   textInput: string;
   onTextChange: (value: string) => void;
   filenameSeparator: FilenameSeparator;
@@ -54,15 +63,24 @@ interface SynthesisWorkspaceProps {
   baseUrl: string;
 }
 
+interface ResolvedSlot {
+  slotNumber: 1 | 2 | 3;
+  speaker: Speaker;
+  style: SpeakerStyle;
+}
+
+const CLOUDFLARED_CMD = 'cloudflared tunnel --url http://127.0.0.1:50021';
+const NGROK_CMD = 'ngrok http 50021';
+
 export function SynthesisWorkspace({
   connectionState,
   connectionError,
   onRetryConnection,
+  onConnectWithUrl,
   speakers,
-  selectedSpeakerUuid,
-  selectedStyleId,
-  onSpeakerChange,
-  onStyleChange,
+  speakerSlots,
+  onSlotSpeakerChange,
+  onSlotStyleChange,
   textInput,
   onTextChange,
   filenameSeparator,
@@ -83,18 +101,51 @@ export function SynthesisWorkspace({
   baseUrl,
 }: SynthesisWorkspaceProps) {
   const [showParams, setShowParams] = useState(false);
+  const [connectMethod, setConnectMethod] = useState<'tunnel' | 'bridge'>('tunnel');
+  const [tunnelUrlInput, setTunnelUrlInput] = useState('');
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  const selectedSpeaker = useMemo(
-    () => speakers.find((s) => s.speaker_uuid === selectedSpeakerUuid) ?? null,
-    [speakers, selectedSpeakerUuid]
-  );
+  const currentOrigin =
+    typeof window !== 'undefined' ? window.location.origin : '';
+  const isRemoteHttps =
+    typeof window !== 'undefined' &&
+    window.location.protocol === 'https:' &&
+    window.location.hostname !== 'localhost' &&
+    window.location.hostname !== '127.0.0.1';
 
-  const availableStyles = selectedSpeaker?.styles ?? [];
+  const handleCopyText = async (key: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey(null), 1800);
+    } catch {
+      // Clipboard API unavailable in restricted iframe
+    }
+  };
 
-  const selectedStyle = useMemo(
-    () => availableStyles.find((st) => st.id === selectedStyleId) ?? null,
-    [availableStyles, selectedStyleId]
-  );
+  const handleTunnelSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = tunnelUrlInput.trim();
+    if (!trimmed) return;
+    onConnectWithUrl(trimmed);
+  };
+
+  const activeResolvedSlots = useMemo<ResolvedSlot[]>(() => {
+    const result: ResolvedSlot[] = [];
+    for (const slot of speakerSlots) {
+      if (!slot.speakerUuid || slot.styleId === null) continue;
+      const speaker = speakers.find((s) => s.speaker_uuid === slot.speakerUuid);
+      const style = speaker?.styles.find((st) => st.id === slot.styleId);
+      if (speaker && style) {
+        result.push({
+          slotNumber: slot.slotNumber,
+          speaker,
+          style,
+        });
+      }
+    }
+    return result;
+  }, [speakerSlots, speakers]);
 
   const nonEmptyLines = useMemo(
     () =>
@@ -105,18 +156,34 @@ export function SynthesisWorkspace({
     [textInput]
   );
 
+  const lineAssignments = useMemo(() => {
+    if (activeResolvedSlots.length === 0) return [];
+    return nonEmptyLines.map((line, index) => {
+      const assigned = activeResolvedSlots[index % activeResolvedSlots.length];
+      return {
+        lineNumber: index + 1,
+        text: line,
+        assigned,
+      };
+    });
+  }, [nonEmptyLines, activeResolvedSlots]);
+
   const sampleFilename = useMemo(() => {
     const sampleText = nonEmptyLines[0] ?? 'こんにちは';
-    const speakerName = selectedSpeaker?.name ?? 'ずんだもん';
-    return buildAudioFilename(sampleText, speakerName, new Date(), filenameSeparator);
-  }, [nonEmptyLines, selectedSpeaker, filenameSeparator]);
+    const firstSpeakerName = activeResolvedSlots[0]?.speaker.name ?? 'ずんだもん';
+    return buildAudioFilename(
+      sampleText,
+      firstSpeakerName,
+      new Date(),
+      filenameSeparator
+    );
+  }, [nonEmptyLines, activeResolvedSlots, filenameSeparator]);
 
   const canSynthesize =
     connectionState === 'connected' &&
     !isGenerating &&
     nonEmptyLines.length > 0 &&
-    selectedSpeaker !== null &&
-    selectedStyle !== null;
+    activeResolvedSlots.length > 0;
 
   const isParamsCustomized =
     voiceParams.speedScale !== 1 ||
@@ -126,58 +193,248 @@ export function SynthesisWorkspace({
 
   return (
     <div className="max-w-[1120px] mx-auto px-6 py-8 space-y-8">
-      {/* Connection Error Notice */}
+      {/* Connection Error & Guided Cloud-to-Local Connector */}
       {connectionState === 'error' && connectionError && (
         <section
           role="alert"
-          className="bg-white border border-[#FECACA] rounded-xl p-5 flex flex-col sm:flex-row sm:items-start justify-between gap-4"
+          className="bg-white border border-[#FECACA] rounded-xl overflow-hidden"
         >
-          <div className="flex items-start gap-3">
-            <AlertCircle className="w-5 h-5 text-[#DC2626] shrink-0 mt-0.5" aria-hidden="true" />
-            <div className="space-y-1.5 text-sm">
-              <h2 className="font-semibold text-[#111827]">
-                VOICEVOX Engine に接続できません
-              </h2>
-              <p className="text-[#4B5563] leading-relaxed">{connectionError}</p>
-              <ul className="text-xs text-[#6B7280] space-y-1 pt-1 list-disc list-inside">
-                <li>
-                  ローカル PC で VOICEVOX 本体または VOICEVOX Engine が起動しているか確認してください（既定: <code className="font-mono text-[#111827]">{baseUrl}</code>）。
-                </li>
-                <li>
-                  ブラウザから接続する場合は、VOICEVOX の設定画面または起動オプションで CORS（許可オリジン）を有効にしてください。
-                </li>
-              </ul>
+          <div className="p-5 flex flex-col sm:flex-row sm:items-start justify-between gap-4 border-b border-[#F3F4F6]">
+            <div className="flex items-start gap-3 min-w-0">
+              <AlertCircle className="w-5 h-5 text-[#DC2626] shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="space-y-1 text-sm min-w-0">
+                <h2 className="font-semibold text-[#111827]">
+                  VOICEVOX Engine に接続できません
+                </h2>
+                <p className="text-xs text-[#4B5563] leading-relaxed">
+                  {connectionError}
+                </p>
+              </div>
             </div>
+            <button
+              type="button"
+              onClick={onRetryConnection}
+              className="inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-medium text-[#111827] bg-white border border-[#D1D5DB] rounded-lg hover:bg-[#F9FAFB] transition-colors whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>現在のURLで再接続</span>
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={onRetryConnection}
-            className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-[#111827] bg-white border border-[#D1D5DB] rounded-lg hover:bg-[#F9FAFB] transition-colors whitespace-nowrap shrink-0"
-          >
-            <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>再接続</span>
-          </button>
+
+          {isRemoteHttps && (
+            <div className="p-5 bg-[#FAFAFA] space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <p className="text-xs font-semibold text-[#111827]">
+                  クラウド画面からローカルの VOICEVOX へ接続する手順
+                </p>
+                <div
+                  role="tablist"
+                  aria-label="接続方式の選択"
+                  className="inline-flex items-center p-1 bg-[#E5E7EB]/70 rounded-lg self-start"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={connectMethod === 'tunnel'}
+                    onClick={() => setConnectMethod('tunnel')}
+                    className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                      connectMethod === 'tunnel'
+                        ? 'bg-white text-[#111827] shadow-xs'
+                        : 'text-[#4B5563] hover:text-[#111827]'
+                    }`}
+                  >
+                    方法1: HTTPS トンネル（おすすめ）
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={connectMethod === 'bridge'}
+                    onClick={() => setConnectMethod('bridge')}
+                    className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                      connectMethod === 'bridge'
+                        ? 'bg-white text-[#111827] shadow-xs'
+                        : 'text-[#4B5563] hover:text-[#111827]'
+                    }`}
+                  >
+                    方法2: ローカル直結（トンネル不要）
+                  </button>
+                </div>
+              </div>
+
+              {connectMethod === 'tunnel' ? (
+                <div className="space-y-4 text-xs text-[#4B5563]">
+                  <p className="leading-relaxed">
+                    本アプリ内蔵のサーバープロキシを経由して接続するため、<strong className="text-[#111827]">VOICEVOX 側の CORS 設定変更もブラウザの制限解除も不要</strong>で、このまま AI Studio 画面内から接続できます。
+                  </p>
+
+                  {/* Step 1 */}
+                  <div className="space-y-2">
+                    <div className="font-medium text-[#111827]">
+                      1. 手元の PC で VOICEVOX を起動し、ターミナルで次のどちらかを実行
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                      <div className="flex items-center justify-between gap-2 px-3 py-2 bg-white border border-[#E5E7EB] rounded-lg">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="text-[11px] text-[#6B7280]">Cloudflare Tunnel（登録不要）</div>
+                          <code className="block font-mono text-[11px] text-[#111827] truncate">
+                            {CLOUDFLARED_CMD}
+                          </code>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyText('cf', CLOUDFLARED_CMD)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-[#374151] bg-[#F8F9FA] border border-[#D1D5DB] rounded hover:bg-[#F3F4F6] transition-colors shrink-0 whitespace-nowrap"
+                        >
+                          {copiedKey === 'cf' ? (
+                            <>
+                              <Check className="w-3 h-3 text-[#16A34A]" aria-hidden="true" />
+                              <span>コピー済み</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" aria-hidden="true" />
+                              <span>コピー</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 px-3 py-2 bg-white border border-[#E5E7EB] rounded-lg">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="text-[11px] text-[#6B7280]">ngrok を使う場合</div>
+                          <code className="block font-mono text-[11px] text-[#111827] truncate">
+                            {NGROK_CMD}
+                          </code>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyText('ngrok', NGROK_CMD)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-[#374151] bg-[#F8F9FA] border border-[#D1D5DB] rounded hover:bg-[#F3F4F6] transition-colors shrink-0 whitespace-nowrap"
+                        >
+                          {copiedKey === 'ngrok' ? (
+                            <>
+                              <Check className="w-3 h-3 text-[#16A34A]" aria-hidden="true" />
+                              <span>コピー済み</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" aria-hidden="true" />
+                              <span>コピー</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Step 2 */}
+                  <form onSubmit={handleTunnelSubmit} className="space-y-2">
+                    <label
+                      htmlFor="tunnel-url-input"
+                      className="block font-medium text-[#111827]"
+                    >
+                      2. 表示された <code className="font-mono">https://...</code> の URL を貼り付けて接続
+                    </label>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        id="tunnel-url-input"
+                        type="url"
+                        value={tunnelUrlInput}
+                        onChange={(e) => setTunnelUrlInput(e.target.value)}
+                        placeholder="https://example-words.trycloudflare.com"
+                        className="flex-1 h-10 px-3 text-xs font-mono bg-white border border-[#D1D5DB] rounded-lg text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#0F8A5F] focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!tunnelUrlInput.trim()}
+                        className="inline-flex items-center justify-center gap-1.5 px-4 h-10 text-xs font-semibold text-white bg-[#0F8A5F] hover:bg-[#0B6E4B] disabled:bg-[#9CA3AF] rounded-lg transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>トンネル URL で接続</span>
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              ) : (
+                <div className="space-y-3 text-xs text-[#4B5563]">
+                  <p className="leading-relaxed">
+                    外部トンネルを使わずに PC 内だけで接続したい場合は、次のどちらかを利用してください。
+                  </p>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div className="p-3.5 bg-white border border-[#E5E7EB] rounded-lg space-y-2.5">
+                      <div className="font-semibold text-[#111827]">
+                        A. ローカル接続ブリッジを使う（別タブで開く）
+                      </div>
+                      <p className="leading-relaxed text-[11px] text-[#6B7280]">
+                        CORS・Private Network Access ヘッダーを付与する 1 ファイルの Node.js スクリプトを手元で起動します（<code className="font-mono text-[#111827]">node voicevox-bridge.mjs</code>）。このページを新しいタブで直接開いたうえで <code className="font-mono text-[#111827]">127.0.0.1:50022</code> に接続します。
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => downloadLocalBridgeScript(currentOrigin)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#111827] bg-white border border-[#D1D5DB] rounded-md hover:bg-[#F9FAFB] transition-colors whitespace-nowrap"
+                        >
+                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>voicevox-bridge.mjs を保存</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onConnectWithUrl('http://127.0.0.1:50022')}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#0F8A5F] hover:bg-[#0B6E4B] rounded-md transition-colors whitespace-nowrap"
+                        >
+                          <span>127.0.0.1:50022 で接続</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="p-3.5 bg-white border border-[#E5E7EB] rounded-lg space-y-2.5">
+                      <div className="font-semibold text-[#111827]">
+                        B. このアプリ自体をローカル PC で起動する
+                      </div>
+                      <p className="leading-relaxed text-[11px] text-[#6B7280]">
+                        プロジェクトをダウンロードして手元の PC で起動すると、<code className="font-mono text-[#111827]">http://localhost:3000</code> から <code className="font-mono text-[#111827]">{baseUrl}</code> へ制限なしでそのまま接続できます。
+                      </p>
+                      <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-[#F8F9FA] border border-[#E5E7EB] rounded font-mono text-[11px] text-[#111827]">
+                        <span className="inline-flex items-center gap-1.5 truncate">
+                          <Terminal className="w-3 h-3 text-[#6B7280] shrink-0" aria-hidden="true" />
+                          <span>npm install &amp;&amp; npm run dev</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyText('local', 'npm install && npm run dev')}
+                          className="text-[11px] font-sans text-[#4B5563] hover:text-[#111827] whitespace-nowrap"
+                        >
+                          {copiedKey === 'local' ? 'コピー済み' : 'コピー'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </section>
       )}
 
       {/* Primary Synthesis Panel */}
       <section className="bg-white border border-[#E5E7EB] rounded-xl overflow-hidden">
-        {/* Step 1: Speaker & Style Selection */}
+        {/* Step 1: 3 Speaker & Style Slots */}
         <div className="p-6 border-b border-[#E5E7EB] space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-2">
             <h1 className="text-lg font-semibold text-[#111827] tracking-tight">
-              話者とスタイルの選択
+              話者とスタイルの選択（3名設定・改行ごとに順番に使用）
             </h1>
             <div className="text-xs text-[#6B7280] tabular-nums">
               {connectionState === 'connecting' ? (
                 <span>話者一覧を取得中...</span>
-              ) : selectedSpeaker && selectedStyle ? (
+              ) : activeResolvedSlots.length > 0 ? (
                 <span>
-                  {selectedSpeaker.name}
-                  <span aria-hidden="true"> · </span>
-                  {selectedStyle.name}
-                  <span aria-hidden="true"> · </span>
-                  <span className="font-mono">ID {selectedStyle.id}</span>
+                  使用順:{' '}
+                  {activeResolvedSlots
+                    .map((s) => `話者${s.slotNumber}`)
+                    .join(' → ')}
+                  {activeResolvedSlots.length > 1 ? ' → 繰り返し' : ''}
                 </span>
               ) : (
                 <span>話者未取得</span>
@@ -185,64 +442,107 @@ export function SynthesisWorkspace({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-            {/* Speaker Select */}
-            <div className="space-y-1.5">
-              <label
-                htmlFor="speaker-select"
-                className="block text-xs font-medium text-[#374151]"
-              >
-                話者 (Speaker)
-              </label>
-              <select
-                id="speaker-select"
-                value={selectedSpeakerUuid}
-                onChange={(e) => onSpeakerChange(e.target.value)}
-                disabled={speakers.length === 0 || isGenerating}
-                className="w-full h-11 px-3.5 text-sm text-[#111827] bg-white border border-[#D1D5DB] rounded-lg focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6] disabled:text-[#9CA3AF] transition-colors"
-              >
-                {speakers.length === 0 ? (
-                  <option value="">
-                    {connectionState === 'connecting'
-                      ? '話者を取得中...'
-                      : '話者が見つかりません'}
-                  </option>
-                ) : (
-                  speakers.map((speaker) => (
-                    <option key={speaker.speaker_uuid} value={speaker.speaker_uuid}>
-                      {speaker.name}（{speaker.styles.length}スタイル）
-                    </option>
-                  ))
-                )}
-              </select>
-            </div>
+          <div className="divide-y divide-[#F3F4F6]">
+            {speakerSlots.map((slot) => {
+              const slotSpeaker =
+                speakers.find((s) => s.speaker_uuid === slot.speakerUuid) ?? null;
+              const slotStyles = slotSpeaker?.styles ?? [];
+              const isSkipped = slot.slotNumber > 1 && slot.speakerUuid === '';
 
-            {/* Style Select */}
-            <div className="space-y-1.5">
-              <label
-                htmlFor="style-select"
-                className="block text-xs font-medium text-[#374151]"
-              >
-                スタイル (Style)
-              </label>
-              <select
-                id="style-select"
-                value={selectedStyleId !== null ? String(selectedStyleId) : ''}
-                onChange={(e) => onStyleChange(Number(e.target.value))}
-                disabled={availableStyles.length === 0 || isGenerating}
-                className="w-full h-11 px-3.5 text-sm text-[#111827] bg-white border border-[#D1D5DB] rounded-lg focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6] disabled:text-[#9CA3AF] transition-colors"
-              >
-                {availableStyles.length === 0 ? (
-                  <option value="">スタイルを選択</option>
-                ) : (
-                  availableStyles.map((style) => (
-                    <option key={style.id} value={String(style.id)}>
-                      {style.name}（ID: {style.id}）
-                    </option>
-                  ))
-                )}
-              </select>
-            </div>
+              return (
+                <div
+                  key={slot.slotNumber}
+                  className="py-3.5 first:pt-0 last:pb-0 grid grid-cols-1 md:grid-cols-[120px_1fr_1fr] gap-3 md:gap-4 items-center"
+                >
+                  <div className="flex items-baseline gap-2">
+                    <span className="font-mono text-xs tabular-nums text-[#6B7280]">
+                      0{slot.slotNumber}.
+                    </span>
+                    <span className="text-sm font-semibold text-[#111827]">
+                      話者 {slot.slotNumber}
+                    </span>
+                  </div>
+
+                  {/* Speaker Select */}
+                  <div className="space-y-1">
+                    <label
+                      htmlFor={`speaker-select-${slot.slotNumber}`}
+                      className="block text-[11px] font-medium text-[#6B7280]"
+                    >
+                      話者 (Speaker)
+                    </label>
+                    <select
+                      id={`speaker-select-${slot.slotNumber}`}
+                      value={slot.speakerUuid}
+                      onChange={(e) =>
+                        onSlotSpeakerChange(slot.slotNumber, e.target.value)
+                      }
+                      disabled={speakers.length === 0 || isGenerating}
+                      className="w-full h-10 px-3 text-sm text-[#111827] bg-white border border-[#D1D5DB] rounded-lg focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6] disabled:text-[#9CA3AF] transition-colors"
+                    >
+                      {speakers.length === 0 ? (
+                        <option value="">
+                          {connectionState === 'connecting'
+                            ? '話者を取得中...'
+                            : '話者が見つかりません'}
+                        </option>
+                      ) : (
+                        <>
+                          {slot.slotNumber > 1 && (
+                            <option value="">使用しない（スキップ）</option>
+                          )}
+                          {speakers.map((speaker) => (
+                            <option
+                              key={speaker.speaker_uuid}
+                              value={speaker.speaker_uuid}
+                            >
+                              {speaker.name}（{speaker.styles.length}スタイル）
+                            </option>
+                          ))}
+                        </>
+                      )}
+                    </select>
+                  </div>
+
+                  {/* Style Select */}
+                  <div className="space-y-1">
+                    <label
+                      htmlFor={`style-select-${slot.slotNumber}`}
+                      className="block text-[11px] font-medium text-[#6B7280]"
+                    >
+                      スタイル (Style)
+                    </label>
+                    <select
+                      id={`style-select-${slot.slotNumber}`}
+                      value={
+                        !isSkipped && slot.styleId !== null
+                          ? String(slot.styleId)
+                          : ''
+                      }
+                      onChange={(e) =>
+                        onSlotStyleChange(slot.slotNumber, Number(e.target.value))
+                      }
+                      disabled={
+                        isSkipped || slotStyles.length === 0 || isGenerating
+                      }
+                      className="w-full h-10 px-3 text-sm text-[#111827] bg-white border border-[#D1D5DB] rounded-lg focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6] disabled:text-[#9CA3AF] transition-colors"
+                    >
+                      {isSkipped ? (
+                        <option value="">—</option>
+                      ) : slotStyles.length === 0 ? (
+                        <option value="">スタイルを選択</option>
+                      ) : (
+                        slotStyles.map((style) => (
+                          <option key={style.id} value={String(style.id)}>
+                            {style.name}（ID: {style.id}）
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
 
@@ -253,7 +553,7 @@ export function SynthesisWorkspace({
               htmlFor="synthesis-textarea"
               className="text-sm font-semibold text-[#111827]"
             >
-              読み上げテキスト（1行ごとに個別の音声ファイルとして作成）
+              読み上げテキスト（改行ごとに設定した話者・スタイルを順番に適用）
             </label>
             <div className="flex items-center gap-4 text-xs text-[#6B7280] tabular-nums">
               <span>有効行数: {nonEmptyLines.length}行</span>
@@ -277,10 +577,52 @@ export function SynthesisWorkspace({
             onChange={(e) => onTextChange(e.target.value)}
             disabled={isGenerating}
             placeholder={
-              '音声にしたいテキストを入力してください。\n改行すると1行ごとに順番に音声を作成し、ダウンロードフォルダへ保存します。\n例:\nおはようございます\n今日も一日よろしくお願いします'
+              '1行目（話者1が読み上げます）\n2行目（話者2が読み上げます）\n3行目（話者3が読み上げます）\n4行目（再び話者1から順番に繰り返します）'
             }
             className="w-full p-4 text-[15px] leading-relaxed text-[#111827] bg-[#F8F9FA] border border-[#D1D5DB] rounded-lg placeholder:text-[#9CA3AF] focus:bg-white focus:border-[#0F8A5F] focus:outline-none resize-y disabled:opacity-60 transition-colors"
           />
+
+          {/* Live Line-to-Speaker Assignment Preview */}
+          {lineAssignments.length > 0 && (
+            <div className="border border-[#E5E7EB] rounded-lg overflow-hidden">
+              <div className="px-3.5 py-2 bg-[#F8F9FA] border-b border-[#E5E7EB] flex items-center justify-between text-xs text-[#4B5563]">
+                <span className="font-medium text-[#111827]">
+                  行ごとの話者割り当てプレビュー
+                </span>
+                <span className="tabular-nums text-[#6B7280]">
+                  全{lineAssignments.length}行
+                </span>
+              </div>
+              <div className="max-h-40 overflow-y-auto divide-y divide-[#F3F4F6] text-xs">
+                {lineAssignments.map((item) => (
+                  <div
+                    key={item.lineNumber}
+                    className="px-3.5 py-2 flex items-center justify-between gap-4"
+                  >
+                    <div className="flex items-baseline gap-2.5 min-w-0">
+                      <span className="font-mono tabular-nums text-[#6B7280] shrink-0">
+                        {String(item.lineNumber).padStart(2, '0')}
+                      </span>
+                      <span className="text-[#111827] truncate" title={item.text}>
+                        {item.text}
+                      </span>
+                    </div>
+                    <span className="text-[#4B5563] whitespace-nowrap shrink-0 tabular-nums">
+                      <span className="font-medium text-[#0B6E4B]">
+                        話者{item.assigned.slotNumber}
+                      </span>
+                      <span aria-hidden="true"> · </span>
+                      <span>{item.assigned.speaker.name}</span>
+                      <span aria-hidden="true"> / </span>
+                      <span className="text-[#6B7280]">
+                        {item.assigned.style.name}
+                      </span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Filename Preview & Separator Option */}
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pt-1 text-xs text-[#4B5563]">
@@ -545,7 +887,7 @@ export function SynthesisWorkspace({
               まだ音声は作成されていません
             </p>
             <p className="text-xs text-[#6B7280]">
-              上のテキストボックスに文章を入力し、「音声作成」を押すと1行ずつ合成・保存されます。
+              上のテキストボックスに文章を入力し、「音声作成」を押すと1行ごとに話者1→話者2→話者3の順で合成・保存されます。
             </p>
           </div>
         ) : (
@@ -583,6 +925,10 @@ export function SynthesisWorkspace({
                         )}
                       </td>
                       <td className="py-3 px-3 whitespace-nowrap text-xs text-[#4B5563]">
+                        <span className="text-[#0B6E4B] font-medium tabular-nums">
+                          話者{job.slotNumber}
+                        </span>
+                        <span aria-hidden="true"> · </span>
                         <span className="text-[#111827] font-medium">
                           {job.speakerName}
                         </span>

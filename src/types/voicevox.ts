@@ -56,9 +56,16 @@ export type JobStatus =
   | 'error'
   | 'cancelled';
 
+export interface SpeakerSlot {
+  slotNumber: 1 | 2 | 3;
+  speakerUuid: string;
+  styleId: number | null;
+}
+
 export interface SynthesisJob {
   id: string;
   lineNumber: number;
+  slotNumber: 1 | 2 | 3;
   text: string;
   speakerName: string;
   styleName: string;

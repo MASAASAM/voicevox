@@ -1,23 +1,26 @@
 import { useMemo, useState } from 'react';
 import { Search, Check } from 'lucide-react';
-import type { ConnectionState, Speaker } from '../types/voicevox';
+import type { ConnectionState, Speaker, SpeakerSlot } from '../types/voicevox';
 
 interface SpeakersDirectoryProps {
   speakers: Speaker[];
   connectionState: ConnectionState;
-  selectedSpeakerUuid: string;
-  selectedStyleId: number | null;
-  onSelectSpeakerStyle: (uuid: string, styleId: number) => void;
+  speakerSlots: SpeakerSlot[];
+  onSelectSpeakerStyleForSlot: (
+    slotNumber: 1 | 2 | 3,
+    uuid: string,
+    styleId: number
+  ) => void;
 }
 
 export function SpeakersDirectory({
   speakers,
   connectionState,
-  selectedSpeakerUuid,
-  selectedStyleId,
-  onSelectSpeakerStyle,
+  speakerSlots,
+  onSelectSpeakerStyleForSlot,
 }: SpeakersDirectoryProps) {
   const [query, setQuery] = useState('');
+  const [targetSlot, setTargetSlot] = useState<1 | 2 | 3>(1);
 
   const filteredSpeakers = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -43,9 +46,14 @@ export function SpeakersDirectory({
     [speakers]
   );
 
+  const getAssignedSlots = (uuid: string, styleId: number): number[] =>
+    speakerSlots
+      .filter((slot) => slot.speakerUuid === uuid && slot.styleId === styleId)
+      .map((slot) => slot.slotNumber);
+
   return (
     <div className="max-w-[1120px] mx-auto px-6 py-8 space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
         <div className="space-y-1">
           <h1 className="text-xl font-semibold text-[#111827] tracking-tight">
             話者・スタイル一覧
@@ -57,19 +65,43 @@ export function SpeakersDirectory({
           </p>
         </div>
 
-        <div className="relative w-full sm:w-72">
-          <Search
-            className="w-4 h-4 text-[#9CA3AF] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-            aria-hidden="true"
-          />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="話者名・スタイル名・IDで検索"
-            aria-label="話者とスタイルを検索"
-            className="w-full h-10 pl-9 pr-3 text-sm bg-white border border-[#D1D5DB] rounded-lg text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#0F8A5F] focus:outline-none transition-colors"
-          />
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+          {/* Target Slot Selector */}
+          <div
+            role="group"
+            aria-label="割り当て先スロット選択"
+            className="inline-flex items-center p-1 bg-[#F3F4F6] rounded-lg"
+          >
+            {([1, 2, 3] as const).map((num) => (
+              <button
+                key={num}
+                type="button"
+                onClick={() => setTargetSlot(num)}
+                className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  targetSlot === num
+                    ? 'bg-white text-[#111827] shadow-xs'
+                    : 'text-[#6B7280] hover:text-[#111827]'
+                }`}
+              >
+                話者 {num} に設定
+              </button>
+            ))}
+          </div>
+
+          <div className="relative w-full sm:w-64">
+            <Search
+              className="w-4 h-4 text-[#9CA3AF] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="話者名・スタイル名・IDで検索"
+              aria-label="話者とスタイルを検索"
+              className="w-full h-9 pl-9 pr-3 text-sm bg-white border border-[#D1D5DB] rounded-lg text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#0F8A5F] focus:outline-none transition-colors"
+            />
+          </div>
         </div>
       </div>
 
@@ -120,33 +152,52 @@ export function SpeakersDirectory({
 
                 <div className="flex-1 flex flex-wrap gap-2">
                   {speaker.styles.map((style) => {
-                    const isSelected =
-                      speaker.speaker_uuid === selectedSpeakerUuid &&
-                      style.id === selectedStyleId;
+                    const assignedNums = getAssignedSlots(
+                      speaker.speaker_uuid,
+                      style.id
+                    );
+                    const isAssignedToTarget = assignedNums.includes(targetSlot);
                     return (
                       <button
                         key={style.id}
                         type="button"
                         onClick={() =>
-                          onSelectSpeakerStyle(speaker.speaker_uuid, style.id)
+                          onSelectSpeakerStyleForSlot(
+                            targetSlot,
+                            speaker.speaker_uuid,
+                            style.id
+                          )
                         }
                         className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
-                          isSelected
+                          isAssignedToTarget
                             ? 'bg-[#0F8A5F] text-white border-[#0F8A5F]'
-                            : 'bg-white text-[#374151] border-[#D1D5DB] hover:border-[#0F8A5F] hover:text-[#0B6E4B]'
+                            : assignedNums.length > 0
+                              ? 'bg-[#0F8A5F]/5 text-[#0B6E4B] border-[#0F8A5F]/40 hover:border-[#0F8A5F]'
+                              : 'bg-white text-[#374151] border-[#D1D5DB] hover:border-[#0F8A5F] hover:text-[#0B6E4B]'
                         }`}
                       >
-                        {isSelected && (
+                        {isAssignedToTarget && (
                           <Check className="w-3.5 h-3.5" aria-hidden="true" />
                         )}
                         <span>{style.name}</span>
                         <span
                           className={`font-mono tabular-nums ${
-                            isSelected ? 'text-white/80' : 'text-[#6B7280]'
+                            isAssignedToTarget ? 'text-white/80' : 'text-[#6B7280]'
                           }`}
                         >
                           {style.id}
                         </span>
+                        {assignedNums.length > 0 && (
+                          <span
+                            className={`text-[11px] tabular-nums ${
+                              isAssignedToTarget
+                                ? 'text-white/90'
+                                : 'text-[#0B6E4B]'
+                            }`}
+                          >
+                            ({assignedNums.map((n) => `話者${n}`).join('/')})
+                          </span>
+                        )}
                       </button>
                     );
                   })}
