@@ -764,6 +764,134 @@ export function SynthesisWorkspace({
             </div>
           </div>
 
+          {/* Start / End Silence Duration (prePhonemeLength / postPhonemeLength) */}
+          <div className="pt-3 border-t border-[#F3F4F6] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-baseline gap-2">
+                <span className="text-xs font-semibold text-[#111827]">
+                  開始・末尾の無音設定
+                </span>
+                <span className="text-[11px] text-[#6B7280] font-mono">
+                  prePhonemeLength / postPhonemeLength
+                </span>
+              </div>
+              {(voiceParams.prePhonemeLength !== 0.1 ||
+                voiceParams.postPhonemeLength !== 0.1) && (
+                <button
+                  type="button"
+                  disabled={isGenerating}
+                  onClick={() =>
+                    onVoiceParamsChange({
+                      ...voiceParams,
+                      prePhonemeLength: 0.1,
+                      postPhonemeLength: 0.1,
+                    })
+                  }
+                  className="inline-flex items-center gap-1 text-xs text-[#4B5563] hover:text-[#111827] disabled:opacity-40 transition-colors whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                  <span>既定（0.10秒）に戻す</span>
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="flex items-center gap-3">
+                <label
+                  htmlFor="param-pre-silence"
+                  className="text-xs font-medium text-[#374151] whitespace-nowrap shrink-0 w-20"
+                >
+                  開始無音
+                </label>
+                <input
+                  type="range"
+                  min={0}
+                  max={3}
+                  step={0.05}
+                  value={Math.min(3, Math.max(0, voiceParams.prePhonemeLength))}
+                  disabled={isGenerating}
+                  aria-label="開始無音スライダー"
+                  onChange={(e) =>
+                    onVoiceParamsChange({
+                      ...voiceParams,
+                      prePhonemeLength: Number(e.target.value),
+                    })
+                  }
+                  className="flex-1 accent-[#0F8A5F]"
+                />
+                <div className="flex items-center gap-1 shrink-0">
+                  <input
+                    id="param-pre-silence"
+                    type="number"
+                    min={0}
+                    max={10}
+                    step={0.05}
+                    value={voiceParams.prePhonemeLength}
+                    disabled={isGenerating}
+                    onChange={(e) => {
+                      const val = Number.parseFloat(e.target.value);
+                      onVoiceParamsChange({
+                        ...voiceParams,
+                        prePhonemeLength: Number.isNaN(val)
+                          ? 0
+                          : Math.min(10, Math.max(0, val)),
+                      });
+                    }}
+                    className="w-20 h-8 px-2 text-right text-xs font-mono tabular-nums text-[#111827] bg-white border border-[#D1D5DB] rounded-md focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6]"
+                  />
+                  <span className="text-xs text-[#6B7280]">秒</span>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3">
+                <label
+                  htmlFor="param-post-silence"
+                  className="text-xs font-medium text-[#374151] whitespace-nowrap shrink-0 w-20"
+                >
+                  末尾無音
+                </label>
+                <input
+                  type="range"
+                  min={0}
+                  max={3}
+                  step={0.05}
+                  value={Math.min(3, Math.max(0, voiceParams.postPhonemeLength))}
+                  disabled={isGenerating}
+                  aria-label="末尾無音スライダー"
+                  onChange={(e) =>
+                    onVoiceParamsChange({
+                      ...voiceParams,
+                      postPhonemeLength: Number(e.target.value),
+                    })
+                  }
+                  className="flex-1 accent-[#0F8A5F]"
+                />
+                <div className="flex items-center gap-1 shrink-0">
+                  <input
+                    id="param-post-silence"
+                    type="number"
+                    min={0}
+                    max={10}
+                    step={0.05}
+                    value={voiceParams.postPhonemeLength}
+                    disabled={isGenerating}
+                    onChange={(e) => {
+                      const val = Number.parseFloat(e.target.value);
+                      onVoiceParamsChange({
+                        ...voiceParams,
+                        postPhonemeLength: Number.isNaN(val)
+                          ? 0
+                          : Math.min(10, Math.max(0, val)),
+                      });
+                    }}
+                    className="w-20 h-8 px-2 text-right text-xs font-mono tabular-nums text-[#111827] bg-white border border-[#D1D5DB] rounded-md focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6]"
+                  />
+                  <span className="text-xs text-[#6B7280]">秒</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
           {/* Optional Collapsible Voice Parameters */}
           <div className="pt-2 border-t border-[#F3F4F6]">
             <button

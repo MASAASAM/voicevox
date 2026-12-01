@@ -38,6 +38,8 @@ export interface VoiceParams {
   pitchScale: number;
   intonationScale: number;
   volumeScale: number;
+  prePhonemeLength: number;
+  postPhonemeLength: number;
 }
 
 export interface ResolvedEndpoints {
