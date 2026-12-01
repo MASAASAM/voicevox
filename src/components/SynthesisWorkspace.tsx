@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useMemo, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } from 'react';
 import {
   Play,
   Square,
@@ -18,6 +18,7 @@ import {
   Check,
   Terminal,
   Link2,
+  FileUp,
 } from 'lucide-react';
 import type {
   ConnectionState,
@@ -104,6 +105,58 @@ export function SynthesisWorkspace({
   const [connectMethod, setConnectMethod] = useState<'tunnel' | 'bridge'>('tunnel');
   const [tunnelUrlInput, setTunnelUrlInput] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [loadedFileName, setLoadedFileName] = useState<string | null>(null);
+  const [fileLoadError, setFileLoadError] = useState<string | null>(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const readTextFile = async (file: File) => {
+    setFileLoadError(null);
+    try {
+      const buffer = await file.arrayBuffer();
+      let decoded: string;
+      try {
+        decoded = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+      } catch {
+        decoded = new TextDecoder('shift_jis').decode(buffer);
+      }
+      // Remove UTF-8 BOM if present and normalize CRLF -> LF
+      const normalized = decoded.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+      onTextChange(normalized);
+      setLoadedFileName(file.name);
+    } catch {
+      setFileLoadError('テキストファイルの読み込みに失敗しました。');
+    }
+  };
+
+  const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      void readTextFile(file);
+    }
+    e.target.value = '';
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLTextAreaElement>) => {
+    e.preventDefault();
+    if (!isGenerating) {
+      setIsDraggingFile(true);
+    }
+  };
+
+  const handleDragLeave = () => {
+    setIsDraggingFile(false);
+  };
+
+  const handleDrop = (e: DragEvent<HTMLTextAreaElement>) => {
+    e.preventDefault();
+    setIsDraggingFile(false);
+    if (isGenerating) return;
+    const file = e.dataTransfer.files?.[0];
+    if (file) {
+      void readTextFile(file);
+    }
+  };
 
   const currentOrigin =
     typeof window !== 'undefined' ? window.location.origin : '';
@@ -548,19 +601,48 @@ export function SynthesisWorkspace({
 
         {/* Step 2: Multi-line Text Input */}
         <div className="p-6 space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <label
-              htmlFor="synthesis-textarea"
-              className="text-sm font-semibold text-[#111827]"
-            >
-              読み上げテキスト（改行ごとに設定した話者・スタイルを順番に適用）
-            </label>
-            <div className="flex items-center gap-4 text-xs text-[#6B7280] tabular-nums">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-baseline gap-2.5">
+              <label
+                htmlFor="synthesis-textarea"
+                className="text-sm font-semibold text-[#111827]"
+              >
+                読み上げテキスト（改行ごとに設定した話者・スタイルを順番に適用）
+              </label>
+              {loadedFileName && (
+                <span className="text-xs text-[#0B6E4B] font-mono">
+                  読込: {loadedFileName}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-3 text-xs text-[#6B7280] tabular-nums">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".txt,.text,.md,.csv,text/plain"
+                onChange={handleFileInputChange}
+                className="hidden"
+                aria-label="テキストファイルを選択"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={isGenerating}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#374151] bg-white border border-[#D1D5DB] rounded-md hover:bg-[#F9FAFB] disabled:opacity-40 transition-colors whitespace-nowrap"
+              >
+                <FileUp className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>テキスト読込</span>
+              </button>
+              <span aria-hidden="true" className="text-[#D1D5DB]">·</span>
               <span>有効行数: {nonEmptyLines.length}行</span>
               {textInput.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => onTextChange('')}
+                  onClick={() => {
+                    onTextChange('');
+                    setLoadedFileName(null);
+                    setFileLoadError(null);
+                  }}
                   disabled={isGenerating}
                   className="text-[#4B5563] hover:text-[#111827] disabled:opacity-40 transition-colors whitespace-nowrap"
                 >
@@ -570,16 +652,29 @@ export function SynthesisWorkspace({
             </div>
           </div>
 
+          {fileLoadError && (
+            <p role="alert" className="text-xs text-[#DC2626]">
+              {fileLoadError}
+            </p>
+          )}
+
           <textarea
             id="synthesis-textarea"
             rows={7}
             value={textInput}
             onChange={(e) => onTextChange(e.target.value)}
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            onDrop={handleDrop}
             disabled={isGenerating}
             placeholder={
-              '1行目（話者1が読み上げます）\n2行目（話者2が読み上げます）\n3行目（話者3が読み上げます）\n4行目（再び話者1から順番に繰り返します）'
+              '1行目（話者1が読み上げます）\n2行目（話者2が読み上げます）\n3行目（話者3が読み上げます）\n4行目（再び話者1から順番に繰り返します）\n※ .txt ファイルをここにドラッグ＆ドロップして読み込むこともできます'
             }
-            className="w-full p-4 text-[15px] leading-relaxed text-[#111827] bg-[#F8F9FA] border border-[#D1D5DB] rounded-lg placeholder:text-[#9CA3AF] focus:bg-white focus:border-[#0F8A5F] focus:outline-none resize-y disabled:opacity-60 transition-colors"
+            className={`w-full p-4 text-[15px] leading-relaxed text-[#111827] border rounded-lg placeholder:text-[#9CA3AF] focus:bg-white focus:border-[#0F8A5F] focus:outline-none resize-y disabled:opacity-60 transition-colors ${
+              isDraggingFile
+                ? 'bg-[#0F8A5F]/5 border-[#0F8A5F]'
+                : 'bg-[#F8F9FA] border-[#D1D5DB]'
+            }`}
           />
 
           {/* Live Line-to-Speaker Assignment Preview */}
