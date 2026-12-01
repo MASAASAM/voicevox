@@ -441,15 +441,12 @@ export async function synthesizeAudio(
   }
 }
 
-export function formatTimestampYYYYMMDDHHmmss(date: Date): string {
+export function formatDateYYYYMMDD(date: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0');
   const year = String(date.getFullYear());
   const month = pad(date.getMonth() + 1);
   const day = pad(date.getDate());
-  const hours = pad(date.getHours());
-  const minutes = pad(date.getMinutes());
-  const seconds = pad(date.getSeconds());
-  return `${year}${month}${day}${hours}${minutes}${seconds}`;
+  return `${year}${month}${day}`;
 }
 
 export function sanitizeFilenameSegment(value: string, maxLength = 60): string {
@@ -469,8 +466,8 @@ export function buildAudioFilename(
 ): string {
   const safeText = sanitizeFilenameSegment(text, 60);
   const safeSpeaker = sanitizeFilenameSegment(speakerName, 40);
-  const timestamp = formatTimestampYYYYMMDDHHmmss(receivedAt);
-  return `${timestamp}${separator}${safeText}${separator}${safeSpeaker}.wav`;
+  const dateStamp = formatDateYYYYMMDD(receivedAt);
+  return `${dateStamp}${separator}${safeText}${separator}${safeSpeaker}.wav`;
 }
 
 export function triggerBrowserDownload(blobUrl: string, filename: string): void {

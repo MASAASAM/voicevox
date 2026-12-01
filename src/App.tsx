@@ -622,7 +622,7 @@ export default function App() {
           controller.signal
         );
 
-        // Step C: Build filename ("YYYYMMDDHHmmss"+"テキスト名"+"話者名".wav) and save to Downloads
+        // Step C: Build filename ("YYYYMMDD"+"テキスト名"+"話者名".wav) and save to Downloads
         const filename = buildAudioFilename(
           job.text,
           job.speakerName,
