@@ -667,12 +667,26 @@ function buildErrorDetails(
   return details;
 }
 
+function formatTimeoutDuration(ms: number): string {
+  const totalSec = Math.max(1, Math.round(ms / 1000));
+  if (totalSec % 60 === 0) {
+    return `${totalSec / 60}分`;
+  }
+  if (totalSec > 60) {
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${mins}分${secs}秒`;
+  }
+  return `${totalSec}秒`;
+}
+
 function runProcess(
   command: string,
   args: string[],
   options: {
     cwd: string;
     timeoutMs: number;
+    inactivityTimeoutMs?: number;
     signal?: AbortSignal;
     env?: NodeJS.ProcessEnv;
     onStdout?: (chunk: string) => void;
@@ -692,26 +706,57 @@ function runProcess(
     let stderr = '';
     let settled = false;
     const shouldCaptureStdout = options.captureStdout !== false;
+    let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        child.kill('SIGKILL');
-        reject(
-          new ProcessFailureError(`${command} の処理がタイムアウトしました。`, {
-            command,
-            exitCode: null,
-            stderr,
-            timedOut: true,
-          })
-        );
+    const clearTimers = () => {
+      clearTimeout(overallTimer);
+      if (inactivityTimer) {
+        clearTimeout(inactivityTimer);
+        inactivityTimer = null;
       }
+    };
+
+    const failWithTimeout = (message: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      options.signal?.removeEventListener('abort', onAbort);
+      child.kill('SIGKILL');
+      reject(
+        new ProcessFailureError(message, {
+          command,
+          exitCode: null,
+          stderr,
+          timedOut: true,
+        })
+      );
+    };
+
+    const overallTimer = setTimeout(() => {
+      failWithTimeout(
+        `${command} の処理が最大実行時間（${formatTimeoutDuration(options.timeoutMs)}）を超過してタイムアウトしました。`
+      );
     }, options.timeoutMs);
+
+    const resetInactivityTimer = () => {
+      if (!options.inactivityTimeoutMs || settled) return;
+      if (inactivityTimer) {
+        clearTimeout(inactivityTimer);
+      }
+      const idleMs = options.inactivityTimeoutMs;
+      inactivityTimer = setTimeout(() => {
+        failWithTimeout(
+          `${command} から ${formatTimeoutDuration(idleMs)} 間出力がなかったためタイムアウトしました。`
+        );
+      }, idleMs);
+    };
+
+    resetInactivityTimer();
 
     const onAbort = () => {
       if (!settled) {
         settled = true;
-        clearTimeout(timer);
+        clearTimers();
         child.kill('SIGKILL');
         reject(new Error('処理がキャンセルされました。'));
       }
@@ -726,6 +771,7 @@ function runProcess(
     }
 
     child.stdout.on('data', (chunk: Buffer) => {
+      resetInactivityTimer();
       const text = chunk.toString('utf-8');
       if (shouldCaptureStdout) {
         stdout += text;
@@ -733,6 +779,7 @@ function runProcess(
       options.onStdout?.(text);
     });
     child.stderr.on('data', (chunk: Buffer) => {
+      resetInactivityTimer();
       const text = chunk.toString('utf-8');
       if (stderr.length < 32768) {
         stderr += text;
@@ -745,7 +792,7 @@ function runProcess(
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      clearTimers();
       options.signal?.removeEventListener('abort', onAbort);
       reject(err);
     });
@@ -753,7 +800,7 @@ function runProcess(
     child.on('close', (code) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      clearTimers();
       options.signal?.removeEventListener('abort', onAbort);
       if (code === 0) {
         resolve({ stdout, stderr });
@@ -985,10 +1032,14 @@ setInterval(() => {
 }, 60000).unref();
 
 function attachSseToJob<T extends BaseJobSnapshot>(
+  req: Request,
   res: Response,
   getSnapshot: () => T,
   listeners: Set<(snap: T) => void>
 ): void {
+  req.setTimeout(0);
+  res.setTimeout(0);
+  req.socket?.setTimeout(0);
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
@@ -1235,6 +1286,17 @@ function computeAutoMaxCharsPerLine(
 
 type WhisperModel = 'tiny' | 'base' | 'small' | 'medium' | 'large-v3' | 'turbo';
 type WhisperLanguage = 'ja' | 'en' | 'auto';
+type WhisperDevice = 'auto' | 'cpu' | 'cuda';
+
+function buildWhisperDeviceArgs(device: WhisperDevice): string[] {
+  if (device === 'cpu') {
+    return ['--device', 'cpu', '--fp16', 'False'];
+  }
+  if (device === 'cuda') {
+    return ['--device', 'cuda'];
+  }
+  return [];
+}
 
 interface WhisperRunner {
   command: 'whisper' | 'python3' | 'python';
@@ -1578,6 +1640,10 @@ async function startServer() {
         const language: WhisperLanguage =
           rawLang === 'en' || rawLang === 'auto' ? rawLang : 'ja';
 
+        const rawDevice = String(req.query.device ?? 'auto');
+        const whisperDevice: WhisperDevice =
+          rawDevice === 'cpu' || rawDevice === 'cuda' ? rawDevice : 'auto';
+
         const runner = await detectWhisperRunner();
         if (!runner) {
           res.status(503).json({
@@ -1587,8 +1653,8 @@ async function startServer() {
           return;
         }
 
-        req.setTimeout(600000);
-        res.setTimeout(600000);
+        req.setTimeout(3600000);
+        res.setTimeout(3600000);
 
         const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'voicevox-whisper-'));
         const abortController = new AbortController();
@@ -1619,19 +1685,25 @@ async function startServer() {
             'json',
             '--output_dir',
             '.',
+            '--verbose',
+            'True',
           ];
           if (language !== 'auto') {
             whisperArgs.push('--language', language);
           }
+          whisperArgs.push(...buildWhisperDeviceArgs(whisperDevice));
 
           await runProcess(runner.command, whisperArgs, {
             cwd: workDir,
-            timeoutMs: 600000,
+            timeoutMs: 60 * 60 * 1000,
+            inactivityTimeoutMs: 10 * 60 * 1000,
             signal: abortController.signal,
+            captureStdout: false,
             env: {
               ...process.env,
               PYTHONUTF8: '1',
               PYTHONIOENCODING: 'utf-8',
+              PYTHONUNBUFFERED: '1',
             },
           });
 
@@ -2178,7 +2250,8 @@ async function startServer() {
 
         await runProcess(ffmpegBin, ffmpegArgs, {
           cwd: workDir,
-          timeoutMs: 600000,
+          timeoutMs: 30 * 60 * 1000,
+          inactivityTimeoutMs: 5 * 60 * 1000,
           signal: abortController.signal,
         });
 
@@ -2293,6 +2366,10 @@ async function startServer() {
       const language: WhisperLanguage =
         rawLang === 'en' || rawLang === 'auto' ? rawLang : 'ja';
 
+      const rawDevice = String(req.query.device ?? 'auto');
+      const whisperDevice: WhisperDevice =
+        rawDevice === 'cpu' || rawDevice === 'cuda' ? rawDevice : 'auto';
+
       let whisperRunner: WhisperRunner | null = null;
       if (engine === 'whisper') {
         whisperRunner = await detectWhisperRunner();
@@ -2379,6 +2456,7 @@ async function startServer() {
             if (language !== 'auto') {
               whisperArgs.push('--language', language);
             }
+            whisperArgs.push(...buildWhisperDeviceArgs(whisperDevice));
             whisperCommandDisplay = `${whisperRunner.command} ${whisperArgs.join(' ')}`;
 
             let stdoutLineBuffer = '';
@@ -2386,7 +2464,8 @@ async function startServer() {
 
             await runProcess(whisperRunner.command, whisperArgs, {
               cwd: workDir,
-              timeoutMs: 600000,
+              timeoutMs: 60 * 60 * 1000,
+              inactivityTimeoutMs: 10 * 60 * 1000,
               signal: abortController.signal,
               captureStdout: false,
               env: {
@@ -2772,10 +2851,16 @@ async function startServer() {
           } else {
             const classified =
               engine === 'gemini' ? classifyGeminiError(err) : null;
+            const whisperTimedOutHint =
+              engine === 'whisper' &&
+              err instanceof ProcessFailureError &&
+              err.timedOut
+                ? ' CPU 実行ではモデルが大きいと時間がかかります。モデルを「tiny」または「base」に変更するか、NVIDIA GPU がある場合はデバイスで「CUDA（GPU）」をお試しください。'
+                : '';
             const msg =
               engine === 'whisper'
                 ? err instanceof Error
-                  ? `ローカル Whisper の実行に失敗しました: ${err.message}`
+                  ? `ローカル Whisper の実行に失敗しました: ${err.message}${whisperTimedOutHint}`
                   : 'ローカル Whisper の実行に失敗しました。'
                 : (classified?.message ?? '文字起こしの実行中にエラーが発生しました。');
             updateTranscribeJob(job, {
@@ -2807,7 +2892,7 @@ async function startServer() {
       res.status(404).json({ error: '指定された文字起こしジョブが見つかりません。' });
       return;
     }
-    attachSseToJob(res, () => job.snapshot, job.listeners);
+    attachSseToJob(req, res, () => job.snapshot, job.listeners);
   });
 
   app.delete('/api/transcribe/jobs/:jobId', async (req: Request, res: Response) => {
@@ -3212,7 +3297,8 @@ async function startServer() {
 
           await runProcess(ffmpegBin, execArgs, {
             cwd: workDir,
-            timeoutMs: 600000,
+            timeoutMs: 30 * 60 * 1000,
+            inactivityTimeoutMs: 5 * 60 * 1000,
             signal: abortController.signal,
             captureStdout: false,
             onStdout: (chunk) => {
@@ -3324,7 +3410,7 @@ async function startServer() {
       res.status(404).json({ error: '指定された動画作成ジョブが見つかりません。' });
       return;
     }
-    attachSseToJob(res, () => job.snapshot, job.listeners);
+    attachSseToJob(req, res, () => job.snapshot, job.listeners);
   });
 
   app.get('/api/video/jobs/:jobId/result', async (req: Request, res: Response) => {

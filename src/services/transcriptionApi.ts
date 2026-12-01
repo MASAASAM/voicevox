@@ -10,6 +10,7 @@ export type WhisperModel =
   | 'large-v3'
   | 'turbo';
 export type WhisperLanguage = 'ja' | 'en' | 'auto';
+export type WhisperDevice = 'auto' | 'cpu' | 'cuda';
 
 export interface TranscribeOptions {
   engine: TranscribeEngine;
@@ -17,6 +18,7 @@ export interface TranscribeOptions {
   diarize?: boolean;
   whisperModel?: WhisperModel;
   language?: WhisperLanguage;
+  whisperDevice?: WhisperDevice;
 }
 
 export interface TranscribeProgressUpdate {
@@ -242,6 +244,7 @@ export async function transcribeAudioFile(
   if (options.engine === 'whisper') {
     params.set('whisperModel', options.whisperModel ?? 'small');
     params.set('language', options.language ?? 'ja');
+    params.set('device', options.whisperDevice ?? 'auto');
   } else {
     params.set('diarize', options.diarize ? 'true' : 'false');
   }

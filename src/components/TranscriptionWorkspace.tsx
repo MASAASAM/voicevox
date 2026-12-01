@@ -32,6 +32,7 @@ import {
   type TranscribeFormat,
   type TranscribeProgressUpdate,
   type TranscriptionEnginesStatus,
+  type WhisperDevice,
   type WhisperLanguage,
   type WhisperModel,
 } from '../services/transcriptionApi';
@@ -43,11 +44,11 @@ interface TranscriptionWorkspaceProps {
 }
 
 const WHISPER_MODELS: { id: WhisperModel; label: string }[] = [
-  { id: 'tiny', label: 'tiny（最速）' },
-  { id: 'base', label: 'base（軽量）' },
+  { id: 'tiny', label: 'tiny（最速・CPU推奨）' },
+  { id: 'base', label: 'base（軽量・CPU向け）' },
   { id: 'small', label: 'small（標準）' },
-  { id: 'medium', label: 'medium（高精度）' },
-  { id: 'large-v3', label: 'large-v3（最高精度）' },
+  { id: 'medium', label: 'medium（高精度・重め）' },
+  { id: 'large-v3', label: 'large-v3（最高精度・GPU推奨）' },
   { id: 'turbo', label: 'turbo（高速・高精度）' },
 ];
 
@@ -55,6 +56,12 @@ const WHISPER_LANGUAGES: { id: WhisperLanguage; label: string }[] = [
   { id: 'ja', label: '日本語 (ja)' },
   { id: 'en', label: '英語 (en)' },
   { id: 'auto', label: '自動判定' },
+];
+
+const WHISPER_DEVICES: { id: WhisperDevice; label: string }[] = [
+  { id: 'auto', label: '自動' },
+  { id: 'cpu', label: 'CPU（FP32）' },
+  { id: 'cuda', label: 'CUDA（GPU）' },
 ];
 
 function formatFileSize(bytes: number): string {
@@ -87,6 +94,7 @@ export function TranscriptionWorkspace({
 
   const [whisperModel, setWhisperModel] = useState<WhisperModel>('small');
   const [whisperLanguage, setWhisperLanguage] = useState<WhisperLanguage>('ja');
+  const [whisperDevice, setWhisperDevice] = useState<WhisperDevice>('auto');
   const [format, setFormat] = useState<TranscribeFormat>('srt');
 
   const [isTranscribing, setIsTranscribing] = useState(false);
@@ -221,6 +229,7 @@ export function TranscriptionWorkspace({
           diarize: false,
           whisperModel,
           language: whisperLanguage,
+          whisperDevice,
         },
         (nextProgress) => setProgress(nextProgress),
         controller.signal
@@ -537,6 +546,24 @@ export function TranscriptionWorkspace({
                         {WHISPER_LANGUAGES.map((lang) => (
                           <option key={lang.id} value={lang.id}>
                             {lang.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="inline-flex items-center gap-1.5 text-xs font-medium text-[#4B5563] whitespace-nowrap">
+                      <span>デバイス:</span>
+                      <select
+                        value={whisperDevice}
+                        disabled={isTranscribing}
+                        onChange={(e) =>
+                          setWhisperDevice(e.target.value as WhisperDevice)
+                        }
+                        className="px-2.5 py-1 text-xs bg-white border border-[#D1D5DB] rounded-lg text-[#111827] focus:border-[#0F8A5F] focus:outline-none"
+                      >
+                        {WHISPER_DEVICES.map((dev) => (
+                          <option key={dev.id} value={dev.id}>
+                            {dev.label}
                           </option>
                         ))}
                       </select>
