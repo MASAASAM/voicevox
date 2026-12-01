@@ -18,7 +18,9 @@ import {
   createAudioQuery,
   fetchAvailableApis,
   fetchSpeakers,
+  mergeWavBlobs,
   normalizeBaseUrl,
+  sanitizeFilenameSegment,
   synthesizeAudio,
   triggerBrowserDownload,
 } from './services/voicevoxApi';
@@ -80,15 +82,28 @@ export default function App() {
     useState<VoiceParams>(DEFAULT_VOICE_PARAMS);
 
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
+  const [generationMode, setGenerationMode] = useState<
+    'single' | 'merged' | null
+  >(null);
   const [generationProgress, setGenerationProgress] = useState<{
     current: number;
     total: number;
   } | null>(null);
+  const [isTesting, setIsTesting] = useState<boolean>(false);
+  const [testProgress, setTestProgress] = useState<{
+    current: number;
+    total: number;
+    lineText: string;
+    speakerLabel: string;
+    phase: 'loading' | 'playing';
+  } | null>(null);
+  const [testError, setTestError] = useState<string | null>(null);
   const [jobs, setJobs] = useState<SynthesisJob[]>([]);
   const [playingJobId, setPlayingJobId] = useState<string | null>(null);
 
   const connectAbortRef = useRef<AbortController | null>(null);
   const synthesisAbortRef = useRef<AbortController | null>(null);
+  const testAbortRef = useRef<AbortController | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const createdUrlsRef = useRef<Set<string>>(new Set());
 
@@ -170,6 +185,7 @@ export default function App() {
     return () => {
       connectAbortRef.current?.abort();
       synthesisAbortRef.current?.abort();
+      testAbortRef.current?.abort();
       if (audioRef.current) {
         audioRef.current.pause();
         audioRef.current = null;
@@ -280,6 +296,212 @@ export default function App() {
     synthesisAbortRef.current?.abort();
   }, []);
 
+  const handleStopTest = useCallback(() => {
+    testAbortRef.current?.abort();
+    testAbortRef.current = null;
+    stopPlayback();
+    setIsTesting(false);
+    setTestProgress(null);
+  }, [stopPlayback]);
+
+  const handleTestPlay = useCallback(async () => {
+    const activeSlots: {
+      slotNumber: 1 | 2 | 3;
+      speaker: Speaker;
+      style: SpeakerStyle;
+    }[] = [];
+
+    for (const slot of speakerSlots) {
+      if (!slot.speakerUuid || slot.styleId === null) continue;
+      const speaker = speakers.find((s) => s.speaker_uuid === slot.speakerUuid);
+      const style = speaker?.styles.find((st) => st.id === slot.styleId);
+      if (speaker && style) {
+        activeSlots.push({
+          slotNumber: slot.slotNumber,
+          speaker,
+          style,
+        });
+      }
+    }
+
+    if (activeSlots.length === 0) return;
+
+    const lines = textInput
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+
+    if (lines.length === 0) return;
+
+    stopPlayback();
+    testAbortRef.current?.abort();
+    const controller = new AbortController();
+    testAbortRef.current = controller;
+
+    setTestError(null);
+    setIsTesting(true);
+
+    const safePreSilence =
+      Number.isFinite(voiceParams.prePhonemeLength) &&
+      voiceParams.prePhonemeLength >= 0
+        ? voiceParams.prePhonemeLength
+        : 0.1;
+    const safePostSilence =
+      Number.isFinite(voiceParams.postPhonemeLength) &&
+      voiceParams.postPhonemeLength >= 0
+        ? voiceParams.postPhonemeLength
+        : 1.0;
+
+    const synthesizeLine = async (index: number): Promise<Blob> => {
+      const assigned = activeSlots[index % activeSlots.length];
+      const query = await createAudioQuery(
+        baseUrl,
+        resolvedEndpoints.audioQueryPath,
+        lines[index],
+        assigned.style.id,
+        controller.signal
+      );
+      const synthesisPayload = {
+        ...query,
+        speedScale: voiceParams.speedScale,
+        pitchScale: voiceParams.pitchScale,
+        intonationScale: voiceParams.intonationScale,
+        volumeScale: voiceParams.volumeScale,
+        prePhonemeLength: safePreSilence,
+        postPhonemeLength: safePostSilence,
+      };
+      const { blob } = await synthesizeAudio(
+        baseUrl,
+        resolvedEndpoints.synthesisPath,
+        synthesisPayload,
+        assigned.style.id,
+        controller.signal
+      );
+      return blob;
+    };
+
+    const playBlob = (blob: Blob): Promise<void> =>
+      new Promise((resolve, reject) => {
+        if (controller.signal.aborted) {
+          resolve();
+          return;
+        }
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        audioRef.current = audio;
+
+        const cleanup = () => {
+          controller.signal.removeEventListener('abort', onAbort);
+          audio.onended = null;
+          audio.onerror = null;
+          if (audioRef.current === audio) {
+            audioRef.current = null;
+          }
+          URL.revokeObjectURL(url);
+        };
+
+        const onAbort = () => {
+          audio.pause();
+          audio.currentTime = 0;
+          cleanup();
+          resolve();
+        };
+
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+
+        audio.onended = () => {
+          cleanup();
+          resolve();
+        };
+
+        audio.onerror = () => {
+          cleanup();
+          reject(new Error('音声のブラウザ再生に失敗しました。'));
+        };
+
+        audio.play().catch((err) => {
+          cleanup();
+          reject(
+            err instanceof Error
+              ? err
+              : new Error('音声再生を開始できませんでした。')
+          );
+        });
+      });
+
+    try {
+      // Pipelined streaming: prefetch the next line while the current line plays
+      let nextTask: Promise<{ blob?: Blob; error?: unknown }> | null =
+        synthesizeLine(0).then(
+          (blob) => ({ blob }),
+          (error) => ({ error })
+        );
+
+      for (let i = 0; i < lines.length; i++) {
+        if (controller.signal.aborted) break;
+
+        const assigned = activeSlots[i % activeSlots.length];
+        const speakerLabel = `話者${assigned.slotNumber}: ${assigned.speaker.name}（${assigned.style.name}）`;
+
+        setTestProgress({
+          current: i + 1,
+          total: lines.length,
+          lineText: lines[i],
+          speakerLabel,
+          phase: 'loading',
+        });
+
+        const result = await nextTask!;
+        if (controller.signal.aborted) break;
+        if (result.error) {
+          throw result.error;
+        }
+
+        // Start fetching next line in the background while current line plays
+        nextTask =
+          i + 1 < lines.length
+            ? synthesizeLine(i + 1).then(
+                (blob) => ({ blob }),
+                (error) => ({ error })
+              )
+            : null;
+
+        setTestProgress({
+          current: i + 1,
+          total: lines.length,
+          lineText: lines[i],
+          speakerLabel,
+          phase: 'playing',
+        });
+
+        await playBlob(result.blob!);
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'テスト再生中にエラーが発生しました。';
+        setTestError(message);
+      }
+    } finally {
+      if (testAbortRef.current === controller) {
+        testAbortRef.current = null;
+      }
+      setIsTesting(false);
+      setTestProgress(null);
+    }
+  }, [
+    baseUrl,
+    resolvedEndpoints.audioQueryPath,
+    resolvedEndpoints.synthesisPath,
+    speakerSlots,
+    speakers,
+    stopPlayback,
+    textInput,
+    voiceParams,
+  ]);
+
   const handleSynthesize = useCallback(async () => {
     const activeSlots: {
       slotNumber: 1 | 2 | 3;
@@ -329,6 +551,7 @@ export default function App() {
 
     setJobs((prev) => [...newJobs, ...prev]);
     setIsGenerating(true);
+    setGenerationMode('single');
     setGenerationProgress({ current: 0, total: newJobs.length });
 
     const updateJob = (id: string, patch: Partial<SynthesisJob>) => {
@@ -423,8 +646,197 @@ export default function App() {
     }
 
     setIsGenerating(false);
+    setGenerationMode(null);
     setGenerationProgress(null);
     synthesisAbortRef.current = null;
+  }, [
+    baseUrl,
+    filenameSeparator,
+    resolvedEndpoints.audioQueryPath,
+    resolvedEndpoints.synthesisPath,
+    speakerSlots,
+    speakers,
+    textInput,
+    voiceParams,
+  ]);
+
+  const handleSynthesizeMerged = useCallback(async () => {
+    const activeSlots: {
+      slotNumber: 1 | 2 | 3;
+      speaker: Speaker;
+      style: SpeakerStyle;
+    }[] = [];
+
+    for (const slot of speakerSlots) {
+      if (!slot.speakerUuid || slot.styleId === null) continue;
+      const speaker = speakers.find((s) => s.speaker_uuid === slot.speakerUuid);
+      const style = speaker?.styles.find((st) => st.id === slot.styleId);
+      if (speaker && style) {
+        activeSlots.push({
+          slotNumber: slot.slotNumber,
+          speaker,
+          style,
+        });
+      }
+    }
+
+    if (activeSlots.length === 0) return;
+
+    const lines = textInput
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+
+    if (lines.length === 0) return;
+
+    const controller = new AbortController();
+    synthesisAbortRef.current = controller;
+
+    const uniqueSpeakerNames = Array.from(
+      new Set(
+        lines.map(
+          (_, idx) => activeSlots[idx % activeSlots.length].speaker.name
+        )
+      )
+    );
+    const speakerSummary =
+      uniqueSpeakerNames.length === 1
+        ? uniqueSpeakerNames[0]
+        : `${uniqueSpeakerNames[0]}他${uniqueSpeakerNames.length - 1}名`;
+
+    const textSummary =
+      lines.length === 1
+        ? lines[0]
+        : `${sanitizeFilenameSegment(lines[0], 30)}他${lines.length - 1}行`;
+
+    const mergedJobId = `merged-${Date.now()}`;
+    const mergedJob: SynthesisJob = {
+      id: mergedJobId,
+      lineNumber: 1,
+      slotNumber: activeSlots[0].slotNumber,
+      isMerged: true,
+      mergedLineCount: lines.length,
+      text:
+        lines.length === 1
+          ? lines[0]
+          : `${lines[0]}（全${lines.length}行を結合）`,
+      speakerName: speakerSummary,
+      styleName:
+        uniqueSpeakerNames.length === 1
+          ? activeSlots[0].style.name
+          : '複数話者',
+      styleId: activeSlots[0].style.id,
+      status: 'queued',
+    };
+
+    setJobs((prev) => [mergedJob, ...prev]);
+    setIsGenerating(true);
+    setGenerationMode('merged');
+    setGenerationProgress({ current: 0, total: lines.length });
+
+    const updateMergedJob = (patch: Partial<SynthesisJob>) => {
+      setJobs((prev) =>
+        prev.map((item) =>
+          item.id === mergedJobId ? { ...item, ...patch } : item
+        )
+      );
+    };
+
+    const safePreSilence =
+      Number.isFinite(voiceParams.prePhonemeLength) &&
+      voiceParams.prePhonemeLength >= 0
+        ? voiceParams.prePhonemeLength
+        : 0.1;
+    const safePostSilence =
+      Number.isFinite(voiceParams.postPhonemeLength) &&
+      voiceParams.postPhonemeLength >= 0
+        ? voiceParams.postPhonemeLength
+        : 1.0;
+
+    try {
+      const blobs: Blob[] = [];
+      let lastReceivedAt = new Date();
+
+      for (let i = 0; i < lines.length; i++) {
+        if (controller.signal.aborted) {
+          updateMergedJob({ status: 'cancelled' });
+          return;
+        }
+
+        const assigned = activeSlots[i % activeSlots.length];
+        setGenerationProgress({ current: i + 1, total: lines.length });
+
+        updateMergedJob({ status: 'querying' });
+        const query = await createAudioQuery(
+          baseUrl,
+          resolvedEndpoints.audioQueryPath,
+          lines[i],
+          assigned.style.id,
+          controller.signal
+        );
+
+        const synthesisPayload = {
+          ...query,
+          speedScale: voiceParams.speedScale,
+          pitchScale: voiceParams.pitchScale,
+          intonationScale: voiceParams.intonationScale,
+          volumeScale: voiceParams.volumeScale,
+          prePhonemeLength: safePreSilence,
+          postPhonemeLength: safePostSilence,
+        };
+
+        updateMergedJob({ status: 'synthesizing' });
+        const { blob, receivedAt } = await synthesizeAudio(
+          baseUrl,
+          resolvedEndpoints.synthesisPath,
+          synthesisPayload,
+          assigned.style.id,
+          controller.signal
+        );
+
+        blobs.push(blob);
+        lastReceivedAt = receivedAt;
+      }
+
+      if (controller.signal.aborted) {
+        updateMergedJob({ status: 'cancelled' });
+        return;
+      }
+
+      const mergedBlob = await mergeWavBlobs(blobs);
+      const filename = buildAudioFilename(
+        textSummary,
+        speakerSummary,
+        lastReceivedAt,
+        filenameSeparator
+      );
+      const audioUrl = URL.createObjectURL(mergedBlob);
+      createdUrlsRef.current.add(audioUrl);
+
+      triggerBrowserDownload(audioUrl, filename);
+
+      updateMergedJob({
+        status: 'completed',
+        filename,
+        receivedAt: lastReceivedAt,
+        audioUrl,
+      });
+    } catch (err) {
+      if (controller.signal.aborted) {
+        updateMergedJob({ status: 'cancelled' });
+      } else {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'まとめて作成中にエラーが発生しました。';
+        updateMergedJob({ status: 'error', errorMessage: message });
+      }
+    } finally {
+      setIsGenerating(false);
+      setGenerationMode(null);
+      setGenerationProgress(null);
+      synthesisAbortRef.current = null;
+    }
   }, [
     baseUrl,
     filenameSeparator,
@@ -515,9 +927,16 @@ export default function App() {
               onVoiceParamsChange={setVoiceParams}
               onResetVoiceParams={() => setVoiceParams(DEFAULT_VOICE_PARAMS)}
               isGenerating={isGenerating}
+              generationMode={generationMode}
               generationProgress={generationProgress}
               onSynthesize={() => void handleSynthesize()}
+              onSynthesizeMerged={() => void handleSynthesizeMerged()}
               onCancelGeneration={handleCancelGeneration}
+              isTesting={isTesting}
+              testProgress={testProgress}
+              testError={testError}
+              onTestPlay={() => void handleTestPlay()}
+              onStopTest={handleStopTest}
               jobs={jobs}
               playingJobId={playingJobId}
               onTogglePlay={handleTogglePlay}

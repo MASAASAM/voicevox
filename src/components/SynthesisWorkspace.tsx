@@ -19,6 +19,8 @@ import {
   Terminal,
   Link2,
   FileUp,
+  Volume2,
+  Layers,
 } from 'lucide-react';
 import type {
   ConnectionState,
@@ -52,9 +54,22 @@ interface SynthesisWorkspaceProps {
   onVoiceParamsChange: (next: VoiceParams) => void;
   onResetVoiceParams: () => void;
   isGenerating: boolean;
+  generationMode: 'single' | 'merged' | null;
   generationProgress: { current: number; total: number } | null;
   onSynthesize: () => void;
+  onSynthesizeMerged: () => void;
   onCancelGeneration: () => void;
+  isTesting: boolean;
+  testProgress: {
+    current: number;
+    total: number;
+    lineText: string;
+    speakerLabel: string;
+    phase: 'loading' | 'playing';
+  } | null;
+  testError: string | null;
+  onTestPlay: () => void;
+  onStopTest: () => void;
   jobs: SynthesisJob[];
   playingJobId: string | null;
   onTogglePlay: (job: SynthesisJob) => void;
@@ -90,9 +105,16 @@ export function SynthesisWorkspace({
   onVoiceParamsChange,
   onResetVoiceParams,
   isGenerating,
+  generationMode,
   generationProgress,
   onSynthesize,
+  onSynthesizeMerged,
   onCancelGeneration,
+  isTesting,
+  testProgress,
+  testError,
+  onTestPlay,
+  onStopTest,
   jobs,
   playingJobId,
   onTogglePlay,
@@ -236,8 +258,18 @@ export function SynthesisWorkspace({
   const canSynthesize =
     connectionState === 'connected' &&
     !isGenerating &&
+    !isTesting &&
     nonEmptyLines.length > 0 &&
     activeResolvedSlots.length > 0;
+
+  const canTestPlay =
+    connectionState === 'connected' &&
+    !isGenerating &&
+    !isTesting &&
+    nonEmptyLines.length > 0 &&
+    activeResolvedSlots.length > 0;
+
+  const isBusy = isGenerating || isTesting;
 
   const isParamsCustomized =
     voiceParams.speedScale !== 1 ||
@@ -738,32 +770,59 @@ export function SynthesisWorkspace({
                 </span>
               </div>
               <div className="max-h-40 overflow-y-auto divide-y divide-[#F3F4F6] text-xs">
-                {lineAssignments.map((item) => (
-                  <div
-                    key={item.lineNumber}
-                    className="px-3.5 py-2 flex items-center justify-between gap-4"
-                  >
-                    <div className="flex items-baseline gap-2.5 min-w-0">
-                      <span className="font-mono tabular-nums text-[#6B7280] shrink-0">
-                        {String(item.lineNumber).padStart(2, '0')}
-                      </span>
-                      <span className="text-[#111827] truncate" title={item.text}>
-                        {item.text}
+                {lineAssignments.map((item) => {
+                  const isActiveTestLine =
+                    testProgress !== null &&
+                    testProgress.current === item.lineNumber;
+                  return (
+                    <div
+                      key={item.lineNumber}
+                      className={`px-3.5 py-2 flex items-center justify-between gap-4 transition-colors ${
+                        isActiveTestLine ? 'bg-[#0F8A5F]/10' : ''
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="font-mono tabular-nums text-[#6B7280] shrink-0">
+                          {String(item.lineNumber).padStart(2, '0')}
+                        </span>
+                        {isActiveTestLine && (
+                          testProgress.phase === 'playing' ? (
+                            <Volume2
+                              className="w-3.5 h-3.5 text-[#0F8A5F] shrink-0"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <Loader2
+                              className="w-3.5 h-3.5 text-[#0F8A5F] animate-spin shrink-0"
+                              aria-hidden="true"
+                            />
+                          )
+                        )}
+                        <span
+                          className={`truncate ${
+                            isActiveTestLine
+                              ? 'text-[#0B6E4B] font-medium'
+                              : 'text-[#111827]'
+                          }`}
+                          title={item.text}
+                        >
+                          {item.text}
+                        </span>
+                      </div>
+                      <span className="text-[#4B5563] whitespace-nowrap shrink-0 tabular-nums">
+                        <span className="font-medium text-[#0B6E4B]">
+                          話者{item.assigned.slotNumber}
+                        </span>
+                        <span aria-hidden="true"> · </span>
+                        <span>{item.assigned.speaker.name}</span>
+                        <span aria-hidden="true"> / </span>
+                        <span className="text-[#6B7280]">
+                          {item.assigned.style.name}
+                        </span>
                       </span>
                     </div>
-                    <span className="text-[#4B5563] whitespace-nowrap shrink-0 tabular-nums">
-                      <span className="font-medium text-[#0B6E4B]">
-                        話者{item.assigned.slotNumber}
-                      </span>
-                      <span aria-hidden="true"> · </span>
-                      <span>{item.assigned.speaker.name}</span>
-                      <span aria-hidden="true"> / </span>
-                      <span className="text-[#6B7280]">
-                        {item.assigned.style.name}
-                      </span>
-                    </span>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1089,6 +1148,39 @@ export function SynthesisWorkspace({
             )}
           </div>
 
+          {/* Streaming Test Playback Status / Error */}
+          {(testProgress || testError) && (
+            <div className="pt-3 border-t border-[#F3F4F6] text-xs">
+              {testProgress && (
+                <div className="flex items-center gap-2 text-[#0B6E4B] min-w-0">
+                  {testProgress.phase === 'playing' ? (
+                    <Volume2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+                  )}
+                  <span className="font-mono tabular-nums shrink-0">
+                    {testProgress.phase === 'playing' ? 'ストリーミング再生中' : '音声準備中'}{' '}
+                    ({testProgress.current}/{testProgress.total})
+                  </span>
+                  <span aria-hidden="true" className="text-[#9CA3AF]">·</span>
+                  <span className="shrink-0 text-[#374151]">
+                    {testProgress.speakerLabel}
+                  </span>
+                  <span aria-hidden="true" className="text-[#9CA3AF]">·</span>
+                  <span className="truncate text-[#111827]">
+                    {testProgress.lineText}
+                  </span>
+                </div>
+              )}
+              {testError && (
+                <p role="alert" className="text-[#DC2626] flex items-center gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>{testError}</span>
+                </p>
+              )}
+            </div>
+          )}
+
           {/* Primary Action Bar */}
           <div className="pt-4 border-t border-[#E5E7EB] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="text-xs text-[#6B7280] space-y-0.5">
@@ -1100,7 +1192,7 @@ export function SynthesisWorkspace({
               </div>
             </div>
 
-            <div className="flex items-center gap-3 shrink-0">
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
               {isGenerating && (
                 <button
                   type="button"
@@ -1110,17 +1202,61 @@ export function SynthesisWorkspace({
                   中止
                 </button>
               )}
+
+              {isTesting ? (
+                <button
+                  type="button"
+                  onClick={onStopTest}
+                  className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-[#111827] bg-white border border-[#D1D5DB] hover:bg-[#F3F4F6] rounded-lg transition-colors whitespace-nowrap"
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                  <span>テスト停止</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onTestPlay}
+                  disabled={!canTestPlay}
+                  className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-[#0B6E4B] bg-white border border-[#0F8A5F] hover:bg-[#0F8A5F]/5 disabled:text-[#9CA3AF] disabled:border-[#D1D5DB] disabled:bg-[#F9FAFB] disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap min-w-[112px]"
+                >
+                  <Volume2 className="w-4 h-4" aria-hidden="true" />
+                  <span>テスト</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={onSynthesizeMerged}
+                disabled={!canSynthesize || isBusy}
+                className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-[#111827] bg-white border border-[#D1D5DB] hover:bg-[#F9FAFB] hover:border-[#9CA3AF] disabled:text-[#9CA3AF] disabled:bg-[#F9FAFB] disabled:border-[#E5E7EB] disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap min-w-[140px]"
+              >
+                {isGenerating && generationMode === 'merged' ? (
+                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Layers className="w-4 h-4 text-[#4B5563]" aria-hidden="true" />
+                )}
+                <span>
+                  {isGenerating &&
+                  generationMode === 'merged' &&
+                  generationProgress
+                    ? `結合中 (${generationProgress.current}/${generationProgress.total})`
+                    : 'まとめて作成'}
+                </span>
+              </button>
+
               <button
                 type="button"
                 onClick={onSynthesize}
-                disabled={!canSynthesize}
+                disabled={!canSynthesize || isBusy}
                 className="inline-flex items-center justify-center gap-2 px-6 py-2.5 text-sm font-semibold text-white bg-[#0F8A5F] hover:bg-[#0B6E4B] disabled:bg-[#9CA3AF] disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap min-w-[140px]"
               >
-                {isGenerating && (
+                {isGenerating && generationMode === 'single' && (
                   <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
                 )}
                 <span>
-                  {isGenerating && generationProgress
+                  {isGenerating &&
+                  generationMode === 'single' &&
+                  generationProgress
                     ? `作成中 (${generationProgress.current}/${generationProgress.total})`
                     : '音声作成'}
                 </span>
@@ -1183,8 +1319,10 @@ export function SynthesisWorkspace({
                       key={job.id}
                       className="hover:bg-[#F9FAFB] transition-colors align-middle"
                     >
-                      <td className="py-3 pl-6 pr-3 font-mono text-xs tabular-nums text-[#6B7280]">
-                        {String(job.lineNumber).padStart(2, '0')}
+                      <td className="py-3 pl-6 pr-3 font-mono text-xs tabular-nums text-[#6B7280] whitespace-nowrap">
+                        {job.isMerged
+                          ? `全${job.mergedLineCount ?? 1}行`
+                          : String(job.lineNumber).padStart(2, '0')}
                       </td>
                       <td className="py-3 px-3 max-w-[260px]">
                         <p className="text-[#111827] truncate" title={job.text}>
@@ -1198,7 +1336,7 @@ export function SynthesisWorkspace({
                       </td>
                       <td className="py-3 px-3 whitespace-nowrap text-xs text-[#4B5563]">
                         <span className="text-[#0B6E4B] font-medium tabular-nums">
-                          話者{job.slotNumber}
+                          {job.isMerged ? 'まとめ' : `話者${job.slotNumber}`}
                         </span>
                         <span aria-hidden="true"> · </span>
                         <span className="text-[#111827] font-medium">

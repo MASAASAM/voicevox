@@ -68,6 +68,8 @@ export interface SynthesisJob {
   id: string;
   lineNumber: number;
   slotNumber: 1 | 2 | 3;
+  isMerged?: boolean;
+  mergedLineCount?: number;
   text: string;
   speakerName: string;
   styleName: string;

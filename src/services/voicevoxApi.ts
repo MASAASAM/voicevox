@@ -382,6 +382,178 @@ export function triggerBrowserDownload(blobUrl: string, filename: string): void 
   document.body.removeChild(anchor);
 }
 
+interface ParsedWav {
+  audioFormat: number;
+  numChannels: number;
+  sampleRate: number;
+  bitsPerSample: number;
+  pcmBytes: Uint8Array;
+}
+
+function parseWavBuffer(buffer: ArrayBuffer): ParsedWav | null {
+  if (buffer.byteLength < 44) return null;
+  const view = new DataView(buffer);
+  const readFourCC = (offset: number) =>
+    String.fromCharCode(
+      view.getUint8(offset),
+      view.getUint8(offset + 1),
+      view.getUint8(offset + 2),
+      view.getUint8(offset + 3)
+    );
+
+  if (readFourCC(0) !== 'RIFF' || readFourCC(8) !== 'WAVE') {
+    return null;
+  }
+
+  let audioFormat = 0;
+  let numChannels = 0;
+  let sampleRate = 0;
+  let bitsPerSample = 0;
+  let pcmBytes: Uint8Array | null = null;
+
+  let offset = 12;
+  while (offset + 8 <= buffer.byteLength) {
+    const chunkId = readFourCC(offset);
+    const chunkSize = view.getUint32(offset + 4, true);
+    const dataStart = offset + 8;
+    const dataEnd = Math.min(dataStart + chunkSize, buffer.byteLength);
+
+    if (chunkId === 'fmt ' && dataEnd - dataStart >= 16) {
+      audioFormat = view.getUint16(dataStart, true);
+      numChannels = view.getUint16(dataStart + 2, true);
+      sampleRate = view.getUint32(dataStart + 4, true);
+      bitsPerSample = view.getUint16(dataStart + 14, true);
+    } else if (chunkId === 'data') {
+      pcmBytes = new Uint8Array(buffer, dataStart, dataEnd - dataStart);
+    }
+
+    offset = dataStart + chunkSize + (chunkSize % 2);
+  }
+
+  if (
+    audioFormat !== 1 ||
+    numChannels <= 0 ||
+    sampleRate <= 0 ||
+    bitsPerSample <= 0 ||
+    !pcmBytes
+  ) {
+    return null;
+  }
+
+  return { audioFormat, numChannels, sampleRate, bitsPerSample, pcmBytes };
+}
+
+function encodeWavFromPcm(
+  pcmChunks: Uint8Array[],
+  numChannels: number,
+  sampleRate: number,
+  bitsPerSample: number
+): Blob {
+  const totalDataBytes = pcmChunks.reduce((sum, c) => sum + c.byteLength, 0);
+  const output = new ArrayBuffer(44 + totalDataBytes);
+  const view = new DataView(output);
+  const bytes = new Uint8Array(output);
+
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const byteRate = sampleRate * blockAlign;
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + totalDataBytes, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM fmt chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
+  writeStr(36, 'data');
+  view.setUint32(40, totalDataBytes, true);
+
+  let writeOffset = 44;
+  for (const chunk of pcmChunks) {
+    bytes.set(chunk, writeOffset);
+    writeOffset += chunk.byteLength;
+  }
+
+  return new Blob([output], { type: 'audio/wav' });
+}
+
+export async function mergeWavBlobs(blobs: Blob[]): Promise<Blob> {
+  if (blobs.length === 0) {
+    throw new Error('結合する音声データがありません。');
+  }
+  if (blobs.length === 1) {
+    return blobs[0];
+  }
+
+  const buffers = await Promise.all(blobs.map((b) => b.arrayBuffer()));
+  const parsedList = buffers.map((buf) => parseWavBuffer(buf));
+
+  const first = parsedList[0];
+  const allCompatiblePcm =
+    first !== null &&
+    parsedList.every(
+      (p) =>
+        p !== null &&
+        p.numChannels === first.numChannels &&
+        p.sampleRate === first.sampleRate &&
+        p.bitsPerSample === first.bitsPerSample
+    );
+
+  if (allCompatiblePcm && first) {
+    const pcmChunks = parsedList.map((p) => p!.pcmBytes);
+    return encodeWavFromPcm(
+      pcmChunks,
+      first.numChannels,
+      first.sampleRate,
+      first.bitsPerSample
+    );
+  }
+
+  // Fallback via Web Audio API if sample rates or channel counts differ
+  const audioCtx = new AudioContext();
+  try {
+    const decodedBuffers: AudioBuffer[] = [];
+    for (const buf of buffers) {
+      decodedBuffers.push(await audioCtx.decodeAudioData(buf.slice(0)));
+    }
+    const sampleRate = decodedBuffers[0].sampleRate;
+    const numChannels = Math.max(...decodedBuffers.map((b) => b.numberOfChannels));
+    const totalFrames = decodedBuffers.reduce((sum, b) => sum + b.length, 0);
+    const pcm16 = new Int16Array(totalFrames * numChannels);
+
+    let frameCursor = 0;
+    for (const decoded of decodedBuffers) {
+      for (let i = 0; i < decoded.length; i++) {
+        for (let ch = 0; ch < numChannels; ch++) {
+          const srcChannel = Math.min(ch, decoded.numberOfChannels - 1);
+          const sample = Math.max(-1, Math.min(1, decoded.getChannelData(srcChannel)[i]));
+          pcm16[(frameCursor + i) * numChannels + ch] =
+            sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+        }
+      }
+      frameCursor += decoded.length;
+    }
+
+    return encodeWavFromPcm(
+      [new Uint8Array(pcm16.buffer)],
+      numChannels,
+      sampleRate,
+      16
+    );
+  } finally {
+    await audioCtx.close();
+  }
+}
+
 export function downloadLocalBridgeScript(allowedOrigin: string): void {
   const safeOrigin = allowedOrigin.replace(/['"\\]/g, '');
   const scriptContent = `// VOICEVOX Local CORS & Private Network Access Bridge
