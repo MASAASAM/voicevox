@@ -17,13 +17,14 @@ import {
   FileText,
   Film,
   Image as ImageIcon,
-  Loader2,
   RefreshCw,
   RotateCcw,
   Square,
   Terminal,
   X,
 } from 'lucide-react';
+import { ErrorAlert, type ApiErrorDetails } from './ErrorAlert';
+import { ProgressPanel } from './ProgressPanel';
 import {
   AUDIO_BITRATE_OPTIONS,
   buildLocalFfmpegCommand,
@@ -38,6 +39,7 @@ import {
   VIDEO_FPS_OPTIONS,
   VIDEO_PRESET_OPTIONS,
   VIDEO_TUNE_OPTIONS,
+  VideoApiError,
   wrapSrtClient,
   type AudioBitrateOption,
   type FfmpegCapabilities,
@@ -47,6 +49,7 @@ import {
   type VideoCodecOption,
   type VideoFpsOption,
   type VideoPresetOption,
+  type VideoProgressUpdate,
   type VideoResolutionPreset,
   type VideoTuneOption,
 } from '../services/videoApi';
@@ -144,7 +147,9 @@ export function VideoCreatorWorkspace({
 
   // Execution states
   const [isCreating, setIsCreating] = useState(false);
+  const [progress, setProgress] = useState<VideoProgressUpdate | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorDetails, setErrorDetails] = useState<ApiErrorDetails | null>(null);
 
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [videoFilename, setVideoFilename] = useState<string>('');
@@ -433,7 +438,9 @@ export function VideoCreatorWorkspace({
     abortRef.current = controller;
 
     setIsCreating(true);
+    setProgress({ percent: 0, stage: '動画作成を準備中...' });
     setErrorMessage(null);
+    setErrorDetails(null);
 
     try {
       const parsedMaxChars = maxCharsInput.trim()
@@ -466,6 +473,7 @@ export function VideoCreatorWorkspace({
           tune,
           faststart,
         },
+        (nextProgress) => setProgress(nextProgress),
         controller.signal
       );
 
@@ -487,14 +495,25 @@ export function VideoCreatorWorkspace({
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
       }
-      const message =
-        err instanceof Error ? err.message : '動画の作成に失敗しました。';
-      setErrorMessage(message);
+      if (err instanceof VideoApiError) {
+        setErrorMessage(err.message);
+        setErrorDetails(err.details);
+      } else {
+        const message =
+          err instanceof Error ? err.message : '動画の作成に失敗しました。';
+        setErrorMessage(message);
+        setErrorDetails(
+          err instanceof Error
+            ? { stage: '動画作成', rawMessage: err.message }
+            : null
+        );
+      }
     } finally {
       if (abortRef.current === controller) {
         abortRef.current = null;
       }
       setIsCreating(false);
+      setProgress(null);
     }
   };
 
@@ -502,6 +521,7 @@ export function VideoCreatorWorkspace({
     abortRef.current?.abort();
     abortRef.current = null;
     setIsCreating(false);
+    setProgress(null);
   };
 
   const handleCopyLocalCommand = async () => {
@@ -1263,21 +1283,22 @@ export function VideoCreatorWorkspace({
 
           {/* Action Area: Direct Execution vs Local PC Command Generator */}
           {executionMode === 'direct' ? (
-            <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
-              <p className="text-xs text-[#6B7280] leading-relaxed">
-                選択中の設定（<code className="font-mono text-[#374151]">{videoCodec}</code> / <code className="font-mono text-[#374151]">{preset}</code> / CRF <code className="font-mono text-[#374151]">{crf}</code> / AAC <code className="font-mono text-[#374151]">{audioBitrate}</code>）で MP4 を直接生成します。
-              </p>
+            <div className="space-y-3 pt-2">
+              {isCreating && progress && (
+                <ProgressPanel
+                  percent={progress.percent}
+                  stage={progress.stage}
+                  detail={progress.detail}
+                />
+              )}
 
-              <div className="flex items-center gap-2 shrink-0">
-                {isCreating ? (
-                  <>
-                    <span className="inline-flex items-center gap-2 text-xs text-[#4B5563] mr-1 whitespace-nowrap">
-                      <Loader2
-                        className="w-3.5 h-3.5 animate-spin text-[#0F8A5F]"
-                        aria-hidden="true"
-                      />
-                      <span>FFmpeg で動画を作成中...</span>
-                    </span>
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <p className="text-xs text-[#6B7280] leading-relaxed">
+                  選択中の設定（<code className="font-mono text-[#374151]">{videoCodec}</code> / <code className="font-mono text-[#374151]">{preset}</code> / CRF <code className="font-mono text-[#374151]">{crf}</code> / AAC <code className="font-mono text-[#374151]">{audioBitrate}</code>）で MP4 を直接生成します。
+                </p>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {isCreating ? (
                     <button
                       type="button"
                       onClick={handleCancel}
@@ -1286,18 +1307,18 @@ export function VideoCreatorWorkspace({
                       <Square className="w-3.5 h-3.5" aria-hidden="true" />
                       <span>中止</span>
                     </button>
-                  </>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={!allFilesReady || ffmpegCaps?.available === false}
-                    onClick={() => void handleCreateVideo()}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-[#0F8A5F] hover:bg-[#0B6E4B] disabled:opacity-45 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap"
-                  >
-                    <Film className="w-4 h-4" aria-hidden="true" />
-                    <span>動画を作成</span>
-                  </button>
-                )}
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={!allFilesReady || ffmpegCaps?.available === false}
+                      onClick={() => void handleCreateVideo()}
+                      className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-[#0F8A5F] hover:bg-[#0B6E4B] disabled:opacity-45 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap"
+                    >
+                      <Film className="w-4 h-4" aria-hidden="true" />
+                      <span>動画を作成</span>
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           ) : (
@@ -1391,16 +1412,7 @@ export function VideoCreatorWorkspace({
           )}
 
           {errorMessage && (
-            <div
-              role="alert"
-              className="flex items-start gap-2.5 p-3.5 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#991B1B]"
-            >
-              <AlertCircle
-                className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5"
-                aria-hidden="true"
-              />
-              <p className="leading-relaxed break-words whitespace-pre-wrap">{errorMessage}</p>
-            </div>
+            <ErrorAlert message={errorMessage} details={errorDetails} />
           )}
         </div>
       </section>

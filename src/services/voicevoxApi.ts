@@ -657,7 +657,8 @@ export async function mergeWavBlobs(blobs: Blob[]): Promise<Blob> {
 
 export async function convertWavBlobToMp3(
   wavBlob: Blob,
-  kbps = 128
+  kbps = 128,
+  onProgress?: (ratio: number) => void
 ): Promise<Blob> {
   const arrayBuffer = await wavBlob.arrayBuffer();
   const parsed = parseWavBuffer(arrayBuffer);
@@ -715,6 +716,8 @@ export async function convertWavBlobToMp3(
   const encoder = new Mp3Encoder(numChannels, sampleRate, kbps);
   const blockSize = 1152;
   const mp3Chunks: BlobPart[] = [];
+  const totalSamples = Math.max(1, leftSamples.length);
+  let blockCount = 0;
 
   for (let i = 0; i < leftSamples.length; i += blockSize) {
     const leftChunk = leftSamples.subarray(i, i + blockSize);
@@ -725,12 +728,18 @@ export async function convertWavBlobToMp3(
     if (encoded.length > 0) {
       mp3Chunks.push(new Uint8Array(encoded));
     }
+    blockCount++;
+    if (onProgress && blockCount % 160 === 0) {
+      onProgress(Math.min(1, i / totalSamples));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
   }
 
   const flushed = encoder.flush();
   if (flushed.length > 0) {
     mp3Chunks.push(new Uint8Array(flushed));
   }
+  onProgress?.(1);
 
   return new Blob(mp3Chunks, { type: 'audio/mpeg' });
 }

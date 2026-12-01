@@ -70,6 +70,12 @@ export interface CreateVideoParams extends VideoEncodingOptions {
   subtitleFile: File;
 }
 
+export interface VideoProgressUpdate {
+  percent: number;
+  stage: string;
+  detail?: string;
+}
+
 export interface CreateVideoResult {
   blob: Blob;
   durationSec: number | null;
@@ -190,8 +196,93 @@ export async function fetchFfmpegCapabilities(
   return (await res.json()) as FfmpegCapabilities;
 }
 
+export interface VideoApiErrorDetails {
+  stage?: string;
+  command?: string;
+  exitCode?: number | null;
+  httpStatus?: number;
+  stderr?: string;
+  rawMessage?: string;
+}
+
+export class VideoApiError extends Error {
+  readonly details: VideoApiErrorDetails | null;
+
+  constructor(message: string, details?: VideoApiErrorDetails | null) {
+    super(message);
+    this.name = 'VideoApiError';
+    this.details = details ?? null;
+  }
+}
+
+function uploadFormDataWithProgress(
+  url: string,
+  formData: FormData,
+  onUploadRatio: (ratio: number) => void,
+  signal?: AbortSignal
+): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+
+    const onAbort = () => {
+      xhr.abort();
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        onUploadRatio(Math.min(1, ev.loaded / ev.total));
+      }
+    };
+
+    xhr.onload = () => {
+      cleanup();
+      onUploadRatio(1);
+      resolve({ status: xhr.status, text: xhr.responseText });
+    };
+
+    xhr.onerror = () => {
+      cleanup();
+      reject(
+        new VideoApiError('動画素材ファイルの送信中に通信エラーが発生しました。', {
+          stage: 'ファイルアップロード',
+          rawMessage: 'Network error during multipart upload to /api/video/jobs',
+        })
+      );
+    };
+
+    xhr.send(formData);
+  });
+}
+
+interface VideoJobSseEvent {
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  percent: number;
+  stage: string;
+  detail?: string;
+  error?: string;
+  errorDetails?: VideoApiErrorDetails;
+  durationSec?: number | null;
+  executedCommand?: string | null;
+  appliedMaxChars?: number | null;
+}
+
 export async function createVideoWithFfmpeg(
   params: CreateVideoParams,
+  onProgress?: (update: VideoProgressUpdate) => void,
   signal?: AbortSignal
 ): Promise<CreateVideoResult> {
   const formData = new FormData();
@@ -219,41 +310,183 @@ export async function createVideoWithFfmpeg(
     formData.append('maxCharsPerLine', String(params.maxCharsPerLine));
   }
 
-  const res = await fetch('/api/create-video', {
-    method: 'POST',
-    body: formData,
-    signal,
-  });
+  let currentPercent = 0;
+  const emitProgress = (percent: number, stage: string, detail?: string) => {
+    currentPercent = Math.max(currentPercent, Math.min(100, Math.round(percent)));
+    onProgress?.({ percent: currentPercent, stage, detail });
+  };
 
-  if (!res.ok) {
-    let errorMessage = `動画作成に失敗しました (HTTP ${res.status})。`;
-    try {
-      const data = (await res.json()) as { error?: string };
-      if (data.error) {
-        errorMessage = data.error;
+  emitProgress(1, '音声・画像・字幕ファイルを送信中...');
+
+  const startRes = await uploadFormDataWithProgress(
+    '/api/video/jobs',
+    formData,
+    (ratio) => {
+      emitProgress(1 + ratio * 7, '音声・画像・字幕ファイルを送信中...');
+    },
+    signal
+  );
+
+  let startData: {
+    jobId?: string;
+    error?: string;
+    errorDetails?: VideoApiErrorDetails;
+  };
+  try {
+    startData = JSON.parse(startRes.text) as {
+      jobId?: string;
+      error?: string;
+      errorDetails?: VideoApiErrorDetails;
+    };
+  } catch {
+    throw new VideoApiError(
+      `動画作成サーバーから不正な応答がありました (HTTP ${startRes.status})。`,
+      {
+        stage: 'ジョブ開始',
+        httpStatus: startRes.status,
+        rawMessage: startRes.text.slice(0, 600),
       }
-    } catch {
-      // ignore JSON parse error
-    }
-    throw new Error(errorMessage);
+    );
   }
 
-  const durationHeader = res.headers.get('X-Video-Duration');
-  const parsedDuration = durationHeader ? Number.parseFloat(durationHeader) : NaN;
-  const durationSec =
-    Number.isFinite(parsedDuration) && parsedDuration > 0
-      ? parsedDuration
-      : null;
+  if (startRes.status < 200 || startRes.status >= 300 || !startData.jobId) {
+    throw new VideoApiError(
+      startData.error || `動画作成の開始に失敗しました (HTTP ${startRes.status})。`,
+      startData.errorDetails ?? {
+        stage: '入力検証・ジョブ開始',
+        httpStatus: startRes.status,
+      }
+    );
+  }
 
-  const maxCharsHeader = res.headers.get('X-Video-Max-Chars');
-  const parsedMaxChars = maxCharsHeader ? Number.parseInt(maxCharsHeader, 10) : NaN;
-  const appliedMaxChars =
-    Number.isFinite(parsedMaxChars) && parsedMaxChars > 0 ? parsedMaxChars : null;
+  const jobId = startData.jobId;
+  const cancelServerJob = () => {
+    void fetch(`/api/video/jobs/${jobId}`, {
+      method: 'DELETE',
+      keepalive: true,
+    }).catch(() => {});
+  };
 
-  const executedCommand = res.headers.get('X-FFmpeg-Command');
+  if (signal?.aborted) {
+    cancelServerJob();
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  signal?.addEventListener('abort', cancelServerJob, { once: true });
 
-  const blob = await res.blob();
-  return { blob, durationSec, executedCommand, appliedMaxChars };
+  try {
+    const sseRes = await fetch(`/api/video/jobs/${jobId}/events`, {
+      cache: 'no-store',
+      signal,
+    });
+    if (!sseRes.ok || !sseRes.body) {
+      throw new VideoApiError(
+        `動画作成の進捗取得に失敗しました (HTTP ${sseRes.status})。`,
+        {
+          stage: '進捗ストリーム接続',
+          httpStatus: sseRes.status,
+        }
+      );
+    }
+
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let completedEvent: VideoJobSseEvent | null = null;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const blocks = buffer.split('\n\n');
+      buffer = blocks.pop() ?? '';
+
+      for (const block of blocks) {
+        const dataLines = block
+          .split('\n')
+          .filter((l) => l.startsWith('data:'))
+          .map((l) => l.slice(5).trim());
+        if (dataLines.length === 0) continue;
+
+        let evt: VideoJobSseEvent;
+        try {
+          evt = JSON.parse(dataLines.join('\n')) as VideoJobSseEvent;
+        } catch {
+          continue;
+        }
+
+        if (evt.status === 'running') {
+          emitProgress(Math.min(98, evt.percent), evt.stage, evt.detail);
+        } else if (evt.status === 'completed') {
+          emitProgress(99, 'MP4 ファイルをダウンロード中...');
+          completedEvent = evt;
+          break;
+        } else if (evt.status === 'failed') {
+          throw new VideoApiError(
+            evt.error || 'FFmpeg による動画作成に失敗しました。',
+            evt.errorDetails ?? { stage: evt.stage }
+          );
+        } else if (evt.status === 'cancelled') {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+      }
+
+      if (completedEvent) break;
+    }
+
+    if (!completedEvent) {
+      throw new VideoApiError('動画作成の完了前にサーバーとの接続が終了しました。', {
+        stage: '進捗ストリーム',
+      });
+    }
+
+    const resultRes = await fetch(`/api/video/jobs/${jobId}/result`, {
+      cache: 'no-store',
+      signal,
+    });
+    if (!resultRes.ok) {
+      let errText = '';
+      try {
+        errText = await resultRes.text();
+      } catch {
+        // ignore
+      }
+      throw new VideoApiError(
+        `完成した動画ファイルの取得に失敗しました (HTTP ${resultRes.status})。`,
+        {
+          stage: 'MP4 ダウンロード',
+          httpStatus: resultRes.status,
+          rawMessage: errText.slice(0, 600) || undefined,
+        }
+      );
+    }
+
+    const blob = await resultRes.blob();
+    emitProgress(100, '動画の作成が完了しました');
+
+    const durationHeader = resultRes.headers.get('X-Video-Duration');
+    const parsedDuration = durationHeader ? Number.parseFloat(durationHeader) : NaN;
+    const durationSec =
+      Number.isFinite(parsedDuration) && parsedDuration > 0
+        ? parsedDuration
+        : (completedEvent.durationSec ?? null);
+
+    const maxCharsHeader = resultRes.headers.get('X-Video-Max-Chars');
+    const parsedMaxChars = maxCharsHeader ? Number.parseInt(maxCharsHeader, 10) : NaN;
+    const appliedMaxChars =
+      Number.isFinite(parsedMaxChars) && parsedMaxChars > 0
+        ? parsedMaxChars
+        : (completedEvent.appliedMaxChars ?? null);
+
+    const executedCommand =
+      resultRes.headers.get('X-FFmpeg-Command') ??
+      completedEvent.executedCommand ??
+      null;
+
+    return { blob, durationSec, executedCommand, appliedMaxChars };
+  } finally {
+    signal?.removeEventListener('abort', cancelServerJob);
+  }
 }
 
 // --- Client-side SRT wrapping & local FFmpeg command generator ---

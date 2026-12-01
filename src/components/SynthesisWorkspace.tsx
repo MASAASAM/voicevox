@@ -37,6 +37,7 @@ import {
   buildAudioFilename,
   downloadLocalBridgeScript,
 } from '../services/voicevoxApi';
+import { ProgressPanel } from './ProgressPanel';
 
 interface SynthesisWorkspaceProps {
   connectionState: ConnectionState;
@@ -1223,6 +1224,21 @@ export function SynthesisWorkspace({
                 </p>
               )}
             </div>
+          )}
+
+          {/* Synthesis Progress Percentage Bar */}
+          {isGenerating && generationProgress && generationProgress.total > 0 && (
+            <ProgressPanel
+              percent={Math.round(
+                (generationProgress.current / generationProgress.total) * 100
+              )}
+              stage={
+                generationMode === 'merged'
+                  ? '音声を結合して作成中...'
+                  : '音声を作成中...'
+              }
+              detail={`${generationProgress.current} / ${generationProgress.total} 行`}
+            />
           )}
 
           {/* Primary Action Bar */}

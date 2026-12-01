@@ -4,7 +4,9 @@ import type { NextFunction, Request, Response } from 'express';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import multer from 'multer';
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
+import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
@@ -585,6 +587,86 @@ function decodeSrtBuffer(buffer: Buffer): string {
   return decoded.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 }
 
+interface ErrorDetails {
+  stage?: string;
+  command?: string;
+  exitCode?: number | null;
+  httpStatus?: number;
+  stderr?: string;
+  rawMessage?: string;
+}
+
+function sanitizeErrorDetailText(text: string): string {
+  return text
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_KEY]')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]')
+    .slice(-4000)
+    .trim();
+}
+
+class ProcessFailureError extends Error {
+  readonly command: string;
+  readonly exitCode: number | null;
+  readonly stderr: string;
+  readonly timedOut: boolean;
+
+  constructor(
+    message: string,
+    opts: {
+      command: string;
+      exitCode: number | null;
+      stderr: string;
+      timedOut?: boolean;
+    }
+  ) {
+    super(message);
+    this.name = 'ProcessFailureError';
+    this.command = opts.command;
+    this.exitCode = opts.exitCode;
+    this.stderr = opts.stderr;
+    this.timedOut = Boolean(opts.timedOut);
+  }
+}
+
+function buildErrorDetails(
+  err: unknown,
+  context: {
+    stage?: string;
+    command?: string;
+    httpStatus?: number;
+  }
+): ErrorDetails {
+  const details: ErrorDetails = {};
+  if (context.stage) details.stage = context.stage;
+  if (context.command) details.command = sanitizeErrorDetailText(context.command);
+  if (context.httpStatus !== undefined) details.httpStatus = context.httpStatus;
+
+  if (err instanceof ProcessFailureError) {
+    details.exitCode = err.exitCode;
+    const cleanedStderr = sanitizeErrorDetailText(err.stderr);
+    if (cleanedStderr) {
+      details.stderr = cleanedStderr;
+    }
+    const cleanedMsg = sanitizeErrorDetailText(err.message);
+    if (cleanedMsg) {
+      details.rawMessage = cleanedMsg;
+    }
+  } else if (err instanceof Error) {
+    const cleanedMsg = sanitizeErrorDetailText(err.message);
+    if (cleanedMsg) {
+      details.rawMessage = cleanedMsg;
+    }
+  } else if (err !== undefined && err !== null) {
+    const cleanedMsg = sanitizeErrorDetailText(String(err));
+    if (cleanedMsg) {
+      details.rawMessage = cleanedMsg;
+    }
+  }
+
+  return details;
+}
+
 function runProcess(
   command: string,
   args: string[],
@@ -593,6 +675,9 @@ function runProcess(
     timeoutMs: number;
     signal?: AbortSignal;
     env?: NodeJS.ProcessEnv;
+    onStdout?: (chunk: string) => void;
+    onStderr?: (chunk: string) => void;
+    captureStdout?: boolean;
   }
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
@@ -606,12 +691,20 @@ function runProcess(
     let stdout = '';
     let stderr = '';
     let settled = false;
+    const shouldCaptureStdout = options.captureStdout !== false;
 
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
         child.kill('SIGKILL');
-        reject(new Error(`${command} の処理がタイムアウトしました。`));
+        reject(
+          new ProcessFailureError(`${command} の処理がタイムアウトしました。`, {
+            command,
+            exitCode: null,
+            stderr,
+            timedOut: true,
+          })
+        );
       }
     }, options.timeoutMs);
 
@@ -633,12 +726,20 @@ function runProcess(
     }
 
     child.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf-8');
+      const text = chunk.toString('utf-8');
+      if (shouldCaptureStdout) {
+        stdout += text;
+      }
+      options.onStdout?.(text);
     });
     child.stderr.on('data', (chunk: Buffer) => {
-      if (stderr.length < 16384) {
-        stderr += chunk.toString('utf-8');
+      const text = chunk.toString('utf-8');
+      if (stderr.length < 32768) {
+        stderr += text;
+      } else {
+        stderr = stderr.slice(-24576) + text;
       }
+      options.onStderr?.(text);
     });
 
     child.on('error', (err) => {
@@ -658,13 +759,271 @@ function runProcess(
         resolve({ stdout, stderr });
       } else {
         reject(
-          new Error(
-            `${command} が終了コード ${code ?? 'unknown'} で失敗しました: ${stderr.slice(-400)}`
+          new ProcessFailureError(
+            `${command} が終了コード ${code ?? 'unknown'} で失敗しました。`,
+            {
+              command,
+              exitCode: code,
+              stderr,
+            }
           )
         );
       }
     });
   });
+}
+
+// --- Real-time Progress Parsing & Job Tracking Helpers ---
+
+const JOB_ID_PATTERN = /^[a-f0-9]{48}$/;
+const MAX_ACTIVE_JOBS = 6;
+const JOB_TTL_MS = 5 * 60 * 1000;
+
+function generateJobId(): string {
+  return crypto.randomBytes(24).toString('hex');
+}
+
+function formatSecCompact(totalSeconds: number): string {
+  const sec = Math.max(0, Math.floor(totalSeconds));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) {
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function parseClockTimeToSeconds(raw: string): number | null {
+  const m = raw.trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{2}(?:\.\d+)?)$/);
+  if (!m) return null;
+  const hours = m[1] ? Number.parseInt(m[1], 10) : 0;
+  const mins = Number.parseInt(m[2], 10);
+  const secs = Number.parseFloat(m[3]);
+  if (!Number.isFinite(hours) || !Number.isFinite(mins) || !Number.isFinite(secs)) {
+    return null;
+  }
+  return hours * 3600 + mins * 60 + secs;
+}
+
+function extractLatestWhisperEndSeconds(text: string): number | null {
+  const regex =
+    /\[\s*(?:\d+:)?\d{2}:\d{2}\.\d+\s*-->\s*((?:\d+:)?\d{2}:\d{2}\.\d+)\s*\]/g;
+  let latest: number | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    const parsed = parseClockTimeToSeconds(match[1]);
+    if (parsed !== null && (latest === null || parsed > latest)) {
+      latest = parsed;
+    }
+  }
+  return latest;
+}
+
+function extractLatestTqdmPercent(text: string): number | null {
+  const regex = /(\d{1,3})%\|/g;
+  let latest: number | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    const val = Number.parseInt(match[1], 10);
+    if (Number.isFinite(val) && val >= 0 && val <= 100) {
+      latest = val;
+    }
+  }
+  return latest;
+}
+
+function extractLatestEndSecondsFromJsonStream(text: string): number | null {
+  const regex = /"endSeconds"\s*:\s*([0-9]+(?:\.[0-9]+)?)/g;
+  let latest: number | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    const val = Number.parseFloat(match[1]);
+    if (Number.isFinite(val) && val >= 0 && (latest === null || val > latest)) {
+      latest = val;
+    }
+  }
+  return latest;
+}
+
+type JobStatus = 'running' | 'completed' | 'failed' | 'cancelled';
+
+interface BaseJobSnapshot {
+  status: JobStatus;
+  percent: number;
+  stage: string;
+  detail?: string;
+  error?: string;
+  errorDetails?: ErrorDetails;
+}
+
+interface VideoJobSnapshot extends BaseJobSnapshot {
+  durationSec?: number | null;
+  executedCommand?: string | null;
+  appliedMaxChars?: number | null;
+}
+
+interface TranscribeJobSnapshot extends BaseJobSnapshot {
+  result?: {
+    text: string;
+    mimeType: 'audio/wav' | 'audio/mp3';
+    bytes: number;
+    engine: 'whisper' | 'gemini';
+  };
+}
+
+interface ManagedVideoJob {
+  id: string;
+  createdAt: number;
+  updatedAt: number;
+  workDir: string | null;
+  outputPath: string | null;
+  abortController: AbortController;
+  snapshot: VideoJobSnapshot;
+  listeners: Set<(snap: VideoJobSnapshot) => void>;
+}
+
+interface ManagedTranscribeJob {
+  id: string;
+  createdAt: number;
+  updatedAt: number;
+  workDir: string | null;
+  abortController: AbortController;
+  snapshot: TranscribeJobSnapshot;
+  listeners: Set<(snap: TranscribeJobSnapshot) => void>;
+}
+
+const videoJobs = new Map<string, ManagedVideoJob>();
+const transcribeJobs = new Map<string, ManagedTranscribeJob>();
+
+function countActiveJobs(): number {
+  let count = 0;
+  for (const job of videoJobs.values()) {
+    if (job.snapshot.status === 'running') count++;
+  }
+  for (const job of transcribeJobs.values()) {
+    if (job.snapshot.status === 'running') count++;
+  }
+  return count;
+}
+
+function updateVideoJob(
+  job: ManagedVideoJob,
+  patch: Partial<VideoJobSnapshot>
+): void {
+  const nextPercent =
+    typeof patch.percent === 'number'
+      ? patch.status === 'completed'
+        ? 100
+        : Math.max(job.snapshot.percent, Math.min(99, Math.round(patch.percent)))
+      : job.snapshot.percent;
+
+  job.snapshot = {
+    ...job.snapshot,
+    ...patch,
+    percent: nextPercent,
+  };
+  job.updatedAt = Date.now();
+  for (const listener of job.listeners) {
+    listener(job.snapshot);
+  }
+}
+
+function updateTranscribeJob(
+  job: ManagedTranscribeJob,
+  patch: Partial<TranscribeJobSnapshot>
+): void {
+  const nextPercent =
+    typeof patch.percent === 'number'
+      ? patch.status === 'completed'
+        ? 100
+        : Math.max(job.snapshot.percent, Math.min(99, Math.round(patch.percent)))
+      : job.snapshot.percent;
+
+  job.snapshot = {
+    ...job.snapshot,
+    ...patch,
+    percent: nextPercent,
+  };
+  job.updatedAt = Date.now();
+  for (const listener of job.listeners) {
+    listener(job.snapshot);
+  }
+}
+
+async function cleanupVideoJobFiles(job: ManagedVideoJob): Promise<void> {
+  const dir = job.workDir;
+  job.workDir = null;
+  job.outputPath = null;
+  if (dir) {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function cleanupTranscribeJobFiles(job: ManagedTranscribeJob): Promise<void> {
+  const dir = job.workDir;
+  job.workDir = null;
+  if (dir) {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, job] of videoJobs.entries()) {
+    if (job.snapshot.status !== 'running' && now - job.updatedAt > JOB_TTL_MS) {
+      videoJobs.delete(id);
+      void cleanupVideoJobFiles(job);
+    }
+  }
+  for (const [id, job] of transcribeJobs.entries()) {
+    if (job.snapshot.status !== 'running' && now - job.updatedAt > JOB_TTL_MS) {
+      transcribeJobs.delete(id);
+      void cleanupTranscribeJobFiles(job);
+    }
+  }
+}, 60000).unref();
+
+function attachSseToJob<T extends BaseJobSnapshot>(
+  res: Response,
+  getSnapshot: () => T,
+  listeners: Set<(snap: T) => void>
+): void {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  let closed = false;
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(keepAlive);
+    listeners.delete(sendSnapshot);
+  };
+
+  const sendSnapshot = (snap: T) => {
+    if (closed || res.writableEnded) return;
+    res.write(`data: ${JSON.stringify(snap)}\n\n`);
+    if (snap.status !== 'running') {
+      cleanup();
+      res.end();
+    }
+  };
+
+  const keepAlive = setInterval(() => {
+    if (closed || res.writableEnded) {
+      cleanup();
+      return;
+    }
+    res.write(': keepalive\n\n');
+  }, 10000);
+
+  res.on('close', cleanup);
+
+  listeners.add(sendSnapshot);
+  sendSnapshot(getSnapshot());
 }
 
 async function probeAudioDuration(
@@ -1855,6 +2214,1189 @@ async function startServer() {
       }
     }
   );
+
+  // --- Real-time Progress Job Endpoints: Transcription (/api/transcribe/jobs/*) ---
+
+  app.post(
+    '/api/transcribe/jobs',
+    (req: Request, res: Response, next: NextFunction) => {
+      rawAudioParser(req, res, (err: unknown) => {
+        if (err) {
+          const status =
+            typeof err === 'object' &&
+            err !== null &&
+            'status' in err &&
+            typeof (err as { status?: unknown }).status === 'number'
+              ? (err as { status: number }).status
+              : 400;
+          if (status === 413) {
+            res.status(413).json({
+              error:
+                '音声ファイルサイズが上限（100MB）を超えています。MP3形式に変換するか、短い音声ファイルをお試しください。',
+            });
+            return;
+          }
+          res.status(400).json({ error: '音声データの読み込みに失敗しました。' });
+          return;
+        }
+        next();
+      });
+    },
+    async (req: Request, res: Response) => {
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        res.status(400).json({ error: '音声ファイルが空です。WAV または MP3 ファイルを選択してください。' });
+        return;
+      }
+
+      const contentTypeHeader = String(req.headers['content-type'] ?? '');
+      const detectedMime = detectAudioMimeType(req.body, contentTypeHeader);
+      if (!detectedMime) {
+        res.status(400).json({
+          error: '未対応のファイル形式です。有効な WAV または MP3 ファイルを選択してください。',
+        });
+        return;
+      }
+
+      if (countActiveJobs() >= MAX_ACTIVE_JOBS) {
+        res.status(429).json({
+          error: '同時に実行できる処理数の上限に達しています。現在実行中の処理が完了してからお試しください。',
+        });
+        return;
+      }
+
+      const rawEngine = String(req.query.engine ?? 'whisper');
+      const engine: 'whisper' | 'gemini' =
+        rawEngine === 'gemini' ? 'gemini' : 'whisper';
+
+      const rawFormat = String(req.query.format ?? 'plain');
+      const format: TranscribeFormat =
+        rawFormat === 'lines' ||
+        rawFormat === 'timestamps' ||
+        rawFormat === 'srt'
+          ? rawFormat
+          : 'plain';
+      const diarize =
+        engine === 'gemini' && String(req.query.diarize ?? 'false') === 'true';
+
+      const rawModel = String(req.query.whisperModel ?? 'small');
+      const whisperModel: WhisperModel =
+        rawModel === 'tiny' ||
+        rawModel === 'base' ||
+        rawModel === 'small' ||
+        rawModel === 'medium' ||
+        rawModel === 'large-v3' ||
+        rawModel === 'turbo'
+          ? rawModel
+          : 'small';
+
+      const rawLang = String(req.query.language ?? 'ja');
+      const language: WhisperLanguage =
+        rawLang === 'en' || rawLang === 'auto' ? rawLang : 'ja';
+
+      let whisperRunner: WhisperRunner | null = null;
+      if (engine === 'whisper') {
+        whisperRunner = await detectWhisperRunner();
+        if (!whisperRunner) {
+          res.status(503).json({
+            error:
+              'この環境に Whisper コマンド（whisper / python -m whisper）が見つかりません。ローカル PC に openai-whisper をインストールして本アプリを起動するか、エンジンを「Gemini API」へ切り替えてください。',
+          });
+          return;
+        }
+      } else if (req.body.length > 20 * 1024 * 1024) {
+        res.status(413).json({
+          error:
+            'Gemini API での文字起こしは 20MB 以下が上限です。MP3形式に変換するか、短い音声ファイルでお試しください。',
+        });
+        return;
+      }
+
+      const audioBuffer = Buffer.from(req.body);
+      const jobId = generateJobId();
+      const abortController = new AbortController();
+      const job: ManagedTranscribeJob = {
+        id: jobId,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        workDir: null,
+        abortController,
+        snapshot: {
+          status: 'running',
+          percent: 5,
+          stage: '音声データを準備中...',
+        },
+        listeners: new Set(),
+      };
+      transcribeJobs.set(jobId, job);
+
+      res.status(202).json({ jobId });
+
+      void (async () => {
+        let whisperCommandDisplay = '';
+        try {
+          if (engine === 'whisper' && whisperRunner) {
+            const workDir = await fs.mkdtemp(
+              path.join(os.tmpdir(), 'voicevox-whisper-')
+            );
+            job.workDir = workDir;
+
+            const ext = detectedMime === 'audio/wav' ? 'wav' : 'mp3';
+            const inputFilename = `input.${ext}`;
+            await fs.writeFile(path.join(workDir, inputFilename), audioBuffer);
+
+            updateTranscribeJob(job, {
+              percent: 10,
+              stage: '音声の長さを解析中...',
+            });
+
+            const audioDurationSec = await probeAudioDuration(
+              workDir,
+              inputFilename,
+              abortController.signal
+            );
+
+            updateTranscribeJob(job, {
+              percent: 14,
+              stage: `ローカル Whisper（${whisperModel}）を読み込み中...`,
+              detail:
+                audioDurationSec !== null
+                  ? `音声長 ${formatSecCompact(audioDurationSec)}`
+                  : undefined,
+            });
+
+            const whisperArgs: string[] = [
+              ...whisperRunner.prefixArgs,
+              inputFilename,
+              '--model',
+              whisperModel,
+              '--output_format',
+              'json',
+              '--output_dir',
+              '.',
+              '--verbose',
+              'True',
+            ];
+            if (language !== 'auto') {
+              whisperArgs.push('--language', language);
+            }
+            whisperCommandDisplay = `${whisperRunner.command} ${whisperArgs.join(' ')}`;
+
+            let stdoutLineBuffer = '';
+            let latestEndSec = 0;
+
+            await runProcess(whisperRunner.command, whisperArgs, {
+              cwd: workDir,
+              timeoutMs: 600000,
+              signal: abortController.signal,
+              captureStdout: false,
+              env: {
+                ...process.env,
+                PYTHONUTF8: '1',
+                PYTHONIOENCODING: 'utf-8',
+                PYTHONUNBUFFERED: '1',
+              },
+              onStdout: (chunk) => {
+                stdoutLineBuffer += chunk;
+                const lines = stdoutLineBuffer.split(/\r?\n/);
+                stdoutLineBuffer = lines.pop() ?? '';
+                const joined = lines.join('\n');
+                const endSec = extractLatestWhisperEndSeconds(joined);
+                if (endSec !== null && endSec > latestEndSec) {
+                  latestEndSec = endSec;
+                  if (audioDurationSec && audioDurationSec > 0) {
+                    const ratio = Math.min(1, endSec / audioDurationSec);
+                    const pct = Math.min(96, Math.round(16 + ratio * 80));
+                    updateTranscribeJob(job, {
+                      percent: pct,
+                      stage: `ローカル Whisper で文字起こし中...`,
+                      detail: `${formatSecCompact(endSec)} / ${formatSecCompact(audioDurationSec)}`,
+                    });
+                  } else {
+                    updateTranscribeJob(job, {
+                      percent: Math.min(92, job.snapshot.percent + 2),
+                      stage: `ローカル Whisper で文字起こし中...`,
+                      detail: `処理済み ${formatSecCompact(endSec)}`,
+                    });
+                  }
+                }
+              },
+              onStderr: (chunk) => {
+                const tqdmPct = extractLatestTqdmPercent(chunk);
+                if (tqdmPct !== null) {
+                  const pct = Math.min(96, Math.round(16 + (tqdmPct / 100) * 80));
+                  updateTranscribeJob(job, {
+                    percent: pct,
+                    stage: `ローカル Whisper で文字起こし中...`,
+                    detail: `${tqdmPct}%`,
+                  });
+                }
+              },
+            });
+
+            updateTranscribeJob(job, {
+              percent: 97,
+              stage: '文字起こし結果を整形中...',
+            });
+
+            const jsonOutputPath = path.join(workDir, 'input.json');
+            const rawJson = await fs.readFile(jsonOutputPath, 'utf-8');
+            const parsed = JSON.parse(rawJson) as {
+              text?: unknown;
+              segments?: Array<{ start?: unknown; end?: unknown; text?: unknown }>;
+            };
+
+            const rawSegments = Array.isArray(parsed.segments)
+              ? parsed.segments.map((seg) => ({
+                  startSeconds: Number(seg.start ?? 0),
+                  endSeconds: Number(seg.end ?? 0),
+                  text: typeof seg.text === 'string' ? seg.text.trim() : '',
+                }))
+              : [];
+
+            let text = '';
+            if (format === 'plain') {
+              text =
+                typeof parsed.text === 'string' && parsed.text.trim()
+                  ? parsed.text.trim()
+                  : rawSegments.map((s) => s.text).filter(Boolean).join('');
+            } else {
+              const segments = sanitizeTimedSegments(rawSegments, audioDurationSec);
+              text = formatTimedSegments(segments, format, false);
+            }
+
+            updateTranscribeJob(job, {
+              status: 'completed',
+              percent: 100,
+              stage: '文字起こしが完了しました',
+              result: {
+                text,
+                mimeType: detectedMime,
+                bytes: audioBuffer.length,
+                engine: 'whisper',
+              },
+            });
+            return;
+          }
+
+          // Gemini API branch with real-time streaming progress
+          updateTranscribeJob(job, {
+            percent: 10,
+            stage: '音声の長さを解析中...',
+          });
+
+          const audioDurationSec = await probeAudioDurationFromBuffer(
+            audioBuffer,
+            detectedMime
+          );
+          if (abortController.signal.aborted) {
+            throw new Error('処理がキャンセルされました。');
+          }
+
+          const needsStructuredSegments = format !== 'plain' || diarize;
+          const base64Audio = audioBuffer.toString('base64');
+
+          updateTranscribeJob(job, {
+            percent: 16,
+            stage: 'Gemini API へ音声を送信中...',
+            detail:
+              audioDurationSec !== null
+                ? `音声長 ${formatSecCompact(audioDurationSec)}`
+                : undefined,
+          });
+
+          let lastErr: unknown = null;
+          const maxAttempts = 2;
+
+          for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            // Smooth pre-token analysis ticker so user sees steady progress while Gemini analyzes audio
+            const expectedAnalyzeMs = Math.min(
+              45000,
+              Math.max(5000, (audioDurationSec ?? 15) * 350)
+            );
+            const analyzeStart = Date.now();
+            let hasReceivedTokens = false;
+            const analyzeTicker = setInterval(() => {
+              if (hasReceivedTokens || abortController.signal.aborted) return;
+              const elapsed = Date.now() - analyzeStart;
+              const ratio = 1 - Math.exp((-2.2 * elapsed) / expectedAnalyzeMs);
+              const pct = Math.min(48, Math.round(18 + ratio * 30));
+              updateTranscribeJob(job, {
+                percent: pct,
+                stage: 'Gemini で音声を解析中...',
+                detail:
+                  audioDurationSec !== null
+                    ? `音声長 ${formatSecCompact(audioDurationSec)}`
+                    : undefined,
+              });
+            }, 600);
+
+            try {
+              const ai = getGeminiClient();
+              let text = '';
+
+              if (!needsStructuredSegments) {
+                const stream = await ai.models.generateContentStream({
+                  model: 'gemini-3.5-transcribe',
+                  contents: {
+                    parts: [
+                      {
+                        inlineData: {
+                          mimeType: detectedMime,
+                          data: base64Audio,
+                        },
+                      },
+                      {
+                        text: 'Transcribe this audio accurately in its original spoken language.',
+                      },
+                    ],
+                  },
+                });
+
+                let accumulated = '';
+                const estimatedChars = Math.max(40, (audioDurationSec ?? 15) * 5.5);
+                for await (const chunk of stream) {
+                  if (abortController.signal.aborted) {
+                    throw new Error('処理がキャンセルされました。');
+                  }
+                  const partText = chunk.text ?? '';
+                  if (partText) {
+                    hasReceivedTokens = true;
+                    accumulated += partText;
+                    const ratio = Math.min(1, accumulated.length / estimatedChars);
+                    const pct = Math.min(95, Math.round(48 + ratio * 47));
+                    updateTranscribeJob(job, {
+                      percent: pct,
+                      stage: '文字起こし結果を生成中...',
+                      detail: `${accumulated.length} 文字を受信中`,
+                    });
+                  }
+                }
+                text = accumulated.trim();
+              } else {
+                const timedPrompt = buildTimedTranscriptionPrompt(
+                  format,
+                  diarize,
+                  audioDurationSec
+                );
+                const candidateModels: {
+                  model: 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
+                  thinkingLevel: ThinkingLevel;
+                }[] = [
+                  { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+                  {
+                    model: 'gemini-3.1-flash-lite',
+                    thinkingLevel: ThinkingLevel.MINIMAL,
+                  },
+                ];
+
+                let structuredResponseText: string | null = null;
+                let modelErr: unknown = null;
+
+                for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
+                  const candidate = candidateModels[mIdx];
+                  if (mIdx > 0) {
+                    updateTranscribeJob(job, {
+                      stage: '混雑のため代替モデルで処理中...',
+                    });
+                  }
+                  try {
+                    const stream = await ai.models.generateContentStream({
+                      model: candidate.model,
+                      contents: {
+                        parts: [
+                          {
+                            inlineData: {
+                              mimeType: detectedMime,
+                              data: base64Audio,
+                            },
+                          },
+                          { text: timedPrompt },
+                        ],
+                      },
+                      config: {
+                        thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
+                        responseMimeType: 'application/json',
+                        responseSchema: {
+                          type: Type.ARRAY,
+                          items: {
+                            type: Type.OBJECT,
+                            properties: {
+                              startSeconds: {
+                                type: Type.NUMBER,
+                                description: 'Start timestamp in seconds (e.g. 0.0)',
+                              },
+                              endSeconds: {
+                                type: Type.NUMBER,
+                                description: 'End timestamp in seconds (e.g. 2.5)',
+                              },
+                              speaker: {
+                                type: Type.STRING,
+                                description: 'Speaker label when diarization is requested',
+                              },
+                              text: {
+                                type: Type.STRING,
+                                description: 'Spoken text for this segment',
+                              },
+                            },
+                            required: ['startSeconds', 'endSeconds', 'text'],
+                          },
+                        },
+                      },
+                    });
+
+                    let accumulated = '';
+                    let maxSeenEndSec = 0;
+                    for await (const chunk of stream) {
+                      if (abortController.signal.aborted) {
+                        throw new Error('処理がキャンセルされました。');
+                      }
+                      const partText = chunk.text ?? '';
+                      if (partText) {
+                        hasReceivedTokens = true;
+                        accumulated += partText;
+                        const seenEnd = extractLatestEndSecondsFromJsonStream(accumulated);
+                        if (seenEnd !== null && seenEnd > maxSeenEndSec) {
+                          maxSeenEndSec = seenEnd;
+                        }
+                        if (audioDurationSec && audioDurationSec > 0 && maxSeenEndSec > 0) {
+                          const ratio = Math.min(1, maxSeenEndSec / audioDurationSec);
+                          const pct = Math.min(96, Math.round(48 + ratio * 48));
+                          updateTranscribeJob(job, {
+                            percent: pct,
+                            stage: 'タイムスタンプ付きで文字起こし中...',
+                            detail: `${formatSecCompact(maxSeenEndSec)} / ${formatSecCompact(audioDurationSec)}`,
+                          });
+                        } else {
+                          const pct = Math.min(
+                            92,
+                            Math.round(48 + Math.min(1, accumulated.length / 4000) * 44)
+                          );
+                          updateTranscribeJob(job, {
+                            percent: pct,
+                            stage: '文字起こし結果を生成中...',
+                          });
+                        }
+                      }
+                    }
+
+                    structuredResponseText = accumulated.trim() || '[]';
+                    break;
+                  } catch (err) {
+                    modelErr = err;
+                    const upperErr =
+                      err instanceof Error ? err.message.toUpperCase() : '';
+                    const isDemandSpike =
+                      upperErr.includes('503') ||
+                      upperErr.includes('UNAVAILABLE') ||
+                      upperErr.includes('OVERLOADED') ||
+                      upperErr.includes('HIGH DEMAND');
+                    if (!isDemandSpike) {
+                      throw err;
+                    }
+                  }
+                }
+
+                if (structuredResponseText === null) {
+                  throw (
+                    modelErr ??
+                    new Error('文字起こしモデルが一時的に混雑しています。')
+                  );
+                }
+
+                updateTranscribeJob(job, {
+                  percent: 98,
+                  stage: '字幕・テキストを整形中...',
+                });
+
+                const parsed: unknown = JSON.parse(structuredResponseText);
+                const segments = sanitizeTimedSegments(parsed, audioDurationSec);
+                text = formatTimedSegments(segments, format, diarize);
+              }
+
+              clearInterval(analyzeTicker);
+              updateTranscribeJob(job, {
+                status: 'completed',
+                percent: 100,
+                stage: '文字起こしが完了しました',
+                result: {
+                  text,
+                  mimeType: detectedMime,
+                  bytes: audioBuffer.length,
+                  engine: 'gemini',
+                },
+              });
+              return;
+            } catch (err) {
+              clearInterval(analyzeTicker);
+              lastErr = err;
+              if (abortController.signal.aborted) {
+                throw err;
+              }
+              const msg = err instanceof Error ? err.message.toUpperCase() : '';
+              const isRetryable =
+                attempt < maxAttempts &&
+                (msg.includes('503') ||
+                  msg.includes('UNAVAILABLE') ||
+                  msg.includes('TIMEOUT') ||
+                  msg.includes('ECONNRESET'));
+              if (isRetryable) {
+                updateTranscribeJob(job, {
+                  stage: '再接続してリトライ中...',
+                });
+                await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+                continue;
+              }
+              break;
+            }
+          }
+
+          const failedStage = job.snapshot.stage;
+          const classified = classifyGeminiError(lastErr);
+          updateTranscribeJob(job, {
+            status: 'failed',
+            stage: 'エラーが発生しました',
+            error: classified.message,
+            errorDetails: buildErrorDetails(lastErr, {
+              stage: failedStage,
+              httpStatus: classified.status,
+            }),
+          });
+        } catch (err) {
+          const failedStage = job.snapshot.stage;
+          if (abortController.signal.aborted) {
+            updateTranscribeJob(job, {
+              status: 'cancelled',
+              stage: '中止されました',
+              error: '処理がキャンセルされました。',
+            });
+          } else {
+            const classified =
+              engine === 'gemini' ? classifyGeminiError(err) : null;
+            const msg =
+              engine === 'whisper'
+                ? err instanceof Error
+                  ? `ローカル Whisper の実行に失敗しました: ${err.message}`
+                  : 'ローカル Whisper の実行に失敗しました。'
+                : (classified?.message ?? '文字起こしの実行中にエラーが発生しました。');
+            updateTranscribeJob(job, {
+              status: 'failed',
+              stage: 'エラーが発生しました',
+              error: msg,
+              errorDetails: buildErrorDetails(err, {
+                stage: failedStage,
+                command: whisperCommandDisplay || undefined,
+                httpStatus: classified?.status,
+              }),
+            });
+          }
+        } finally {
+          await cleanupTranscribeJobFiles(job);
+        }
+      })();
+    }
+  );
+
+  app.get('/api/transcribe/jobs/:jobId/events', (req: Request, res: Response) => {
+    const jobId = String(req.params.jobId ?? '');
+    if (!JOB_ID_PATTERN.test(jobId)) {
+      res.status(400).json({ error: 'ジョブ ID の形式が不正です。' });
+      return;
+    }
+    const job = transcribeJobs.get(jobId);
+    if (!job) {
+      res.status(404).json({ error: '指定された文字起こしジョブが見つかりません。' });
+      return;
+    }
+    attachSseToJob(res, () => job.snapshot, job.listeners);
+  });
+
+  app.delete('/api/transcribe/jobs/:jobId', async (req: Request, res: Response) => {
+    const jobId = String(req.params.jobId ?? '');
+    if (!JOB_ID_PATTERN.test(jobId)) {
+      res.status(400).json({ error: 'ジョブ ID の形式が不正です。' });
+      return;
+    }
+    const job = transcribeJobs.get(jobId);
+    if (!job) {
+      res.status(204).end();
+      return;
+    }
+    job.abortController.abort();
+    updateTranscribeJob(job, {
+      status: 'cancelled',
+      stage: '中止されました',
+    });
+    await cleanupTranscribeJobFiles(job);
+    transcribeJobs.delete(jobId);
+    res.status(204).end();
+  });
+
+  // --- Real-time Progress Job Endpoints: Video Creation (/api/video/jobs/*) ---
+
+  app.post(
+    '/api/video/jobs',
+    (req: Request, res: Response, next: NextFunction) => {
+      videoUpload(req, res, (err: unknown) => {
+        if (err) {
+          if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+            res.status(413).json({
+              error: 'ファイルサイズが上限（100MB）を超えています。より小さいファイルを選択してください。',
+            });
+            return;
+          }
+          res.status(400).json({ error: 'アップロードファイルの読み込みに失敗しました。' });
+          return;
+        }
+        next();
+      });
+    },
+    async (req: Request, res: Response) => {
+      const files = req.files as
+        | Record<string, Express.Multer.File[]>
+        | undefined;
+      const audioFile = files?.audio?.[0];
+      const imageFile = files?.image?.[0];
+      const subtitleFile = files?.subtitle?.[0];
+
+      if (!audioFile || !imageFile || !subtitleFile) {
+        res.status(400).json({
+          error: '音声（WAV/MP3）、背景画像（JPEG/PNG/GIF）、字幕（SRT）の3ファイルをすべて選択してください。',
+        });
+        return;
+      }
+
+      if (audioFile.buffer.length > 100 * 1024 * 1024) {
+        res.status(413).json({ error: '音声ファイルは 100MB 以下にしてください。' });
+        return;
+      }
+      if (imageFile.buffer.length > 20 * 1024 * 1024) {
+        res.status(413).json({ error: '背景画像は 20MB 以下にしてください。' });
+        return;
+      }
+      if (subtitleFile.buffer.length > 5 * 1024 * 1024) {
+        res.status(413).json({ error: 'SRT ファイルは 5MB 以下にしてください。' });
+        return;
+      }
+
+      const audioMime = detectAudioMimeType(audioFile.buffer, audioFile.mimetype || '');
+      if (!audioMime) {
+        res.status(400).json({
+          error: '音声ファイルは有効な WAV または MP3 形式で指定してください。',
+        });
+        return;
+      }
+
+      const imageKind = detectImageKind(imageFile.buffer);
+      if (!imageKind) {
+        res.status(400).json({
+          error: '背景画像は有効な JPEG・PNG・GIF 形式で指定してください。',
+        });
+        return;
+      }
+
+      const srtText = decodeSrtBuffer(subtitleFile.buffer).trim();
+      if (!srtText || !srtText.includes('-->')) {
+        res.status(400).json({
+          error: 'SRT ファイルの形式が正しくありません（タイムコード "-->" が見つかりません）。',
+        });
+        return;
+      }
+
+      if (countActiveJobs() >= MAX_ACTIVE_JOBS) {
+        res.status(429).json({
+          error: '同時に実行できる処理数の上限に達しています。現在実行中の処理が完了してからお試しください。',
+        });
+        return;
+      }
+
+      const ffmpegCaps = await detectFfmpegCapabilities();
+      if (!ffmpegCaps.available) {
+        res.status(503).json({
+          error:
+            'この環境に FFmpeg が見つかりません。ローカル PC に FFmpeg をインストールして PATH を通すか（または .env の FFMPEG_PATH に設定）、モードを「ローカル PC 用コマンド生成」へ切り替えてください。',
+        });
+        return;
+      }
+
+      const rawResolution = String(req.body?.resolution ?? '1280x720');
+      const resolution: VideoResolutionPreset =
+        rawResolution === 'source' ||
+        rawResolution === '1280x720' ||
+        rawResolution === '1920x1080' ||
+        rawResolution === '1080x1920'
+          ? rawResolution
+          : '1280x720';
+
+      const parsedFontSize = Number.parseInt(String(req.body?.fontSize ?? '24'), 10);
+      const fontSize =
+        Number.isFinite(parsedFontSize) && parsedFontSize >= 12 && parsedFontSize <= 72
+          ? parsedFontSize
+          : 24;
+
+      const parsedMarginV = Number.parseInt(String(req.body?.marginV ?? '28'), 10);
+      const marginV =
+        Number.isFinite(parsedMarginV) && parsedMarginV >= 0 && parsedMarginV <= 200
+          ? parsedMarginV
+          : 28;
+
+      const parsedOutline = Number.parseInt(String(req.body?.outline ?? '2'), 10);
+      const outline =
+        Number.isFinite(parsedOutline) && parsedOutline >= 0 && parsedOutline <= 6
+          ? parsedOutline
+          : 2;
+
+      const rawAlignment = String(req.body?.alignment ?? 'bottom');
+      const alignment: SubtitleAlignment =
+        rawAlignment === 'top' || rawAlignment === 'middle' ? rawAlignment : 'bottom';
+      const assAlignment = alignment === 'top' ? 6 : alignment === 'middle' ? 10 : 2;
+
+      const rawMaxChars = String(req.body?.maxCharsPerLine ?? '').trim();
+      const parsedMaxChars = rawMaxChars ? Number.parseInt(rawMaxChars, 10) : NaN;
+      const explicitMaxChars =
+        Number.isFinite(parsedMaxChars) && parsedMaxChars >= 4 && parsedMaxChars <= 60
+          ? parsedMaxChars
+          : null;
+
+      const rawFontName = String(req.body?.fontName ?? 'auto');
+      const fontName: SubtitleFontOption = ALLOWED_SUBTITLE_FONTS.includes(
+        rawFontName as SubtitleFontOption
+      )
+        ? (rawFontName as SubtitleFontOption)
+        : 'auto';
+
+      const rawCodec = String(req.body?.videoCodec ?? 'libx264');
+      const videoCodec: VideoCodecOption = ALLOWED_VIDEO_CODECS.includes(
+        rawCodec as VideoCodecOption
+      )
+        ? (rawCodec as VideoCodecOption)
+        : 'libx264';
+
+      if (!ffmpegCaps.encoders.includes(videoCodec)) {
+        res.status(400).json({
+          error: `選択された映像コーデック（${videoCodec}）はこの環境の FFmpeg で利用できません。利用可能なコーデック: ${ffmpegCaps.encoders.join(', ')}`,
+        });
+        return;
+      }
+
+      const rawPreset = String(req.body?.preset ?? 'ultrafast');
+      const preset: VideoPresetOption = ALLOWED_VIDEO_PRESETS.includes(
+        rawPreset as VideoPresetOption
+      )
+        ? (rawPreset as VideoPresetOption)
+        : 'ultrafast';
+
+      const parsedCrf = Number.parseInt(String(req.body?.crf ?? '23'), 10);
+      const crf =
+        Number.isFinite(parsedCrf) && parsedCrf >= 15 && parsedCrf <= 35
+          ? parsedCrf
+          : 23;
+
+      const rawFps = String(req.body?.fps ?? 'auto');
+      const fps: VideoFpsOption = ALLOWED_VIDEO_FPS.includes(rawFps as VideoFpsOption)
+        ? (rawFps as VideoFpsOption)
+        : 'auto';
+
+      const rawAudioBitrate = String(req.body?.audioBitrate ?? '192k');
+      const audioBitrate: AudioBitrateOption = ALLOWED_AUDIO_BITRATES.includes(
+        rawAudioBitrate as AudioBitrateOption
+      )
+        ? (rawAudioBitrate as AudioBitrateOption)
+        : '192k';
+
+      const rawTune = String(req.body?.tune ?? 'stillimage');
+      const tune: VideoTuneOption = ALLOWED_VIDEO_TUNES.includes(
+        rawTune as VideoTuneOption
+      )
+        ? (rawTune as VideoTuneOption)
+        : 'stillimage';
+
+      const faststart = String(req.body?.faststart ?? 'true') !== 'false';
+
+      const audioBuffer = Buffer.from(audioFile.buffer);
+      const imageBuffer = Buffer.from(imageFile.buffer);
+
+      const jobId = generateJobId();
+      const abortController = new AbortController();
+      const job: ManagedVideoJob = {
+        id: jobId,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        workDir: null,
+        outputPath: null,
+        abortController,
+        snapshot: {
+          status: 'running',
+          percent: 8,
+          stage: '作業ファイルを準備中...',
+        },
+        listeners: new Set(),
+      };
+      videoJobs.set(jobId, job);
+
+      res.status(202).json({ jobId });
+
+      void (async () => {
+        let ffmpegCommandDisplay = '';
+        try {
+          const workDir = await fs.mkdtemp(
+            path.join(os.tmpdir(), 'voicevox-video-')
+          );
+          job.workDir = workDir;
+          const ffmpegBin = getFfmpegBin();
+
+          const audioExt = audioMime === 'audio/wav' ? 'wav' : 'mp3';
+          const audioFilename = `audio.${audioExt}`;
+          const bgFilename = `background.${imageKind}`;
+          const srtFilename = 'subtitles.srt';
+          const outputFilename = 'output.mp4';
+
+          await Promise.all([
+            fs.writeFile(path.join(workDir, audioFilename), audioBuffer),
+            fs.writeFile(path.join(workDir, bgFilename), imageBuffer),
+          ]);
+
+          updateVideoJob(job, {
+            percent: 11,
+            stage: '音声長・画像サイズを解析中...',
+          });
+
+          const [audioDuration, animatedGif, sourceDims] = await Promise.all([
+            probeAudioDuration(workDir, audioFilename, abortController.signal),
+            imageKind === 'gif'
+              ? isAnimatedGif(workDir, bgFilename, abortController.signal)
+              : Promise.resolve(false),
+            resolution === 'source'
+              ? probeVideoDimensions(workDir, bgFilename, abortController.signal)
+              : Promise.resolve(null),
+          ]);
+
+          const targetDims =
+            resolution === 'source'
+              ? (sourceDims ?? { width: 1280, height: 720 })
+              : (() => {
+                  const [wStr, hStr] = resolution.split('x');
+                  return {
+                    width: Number.parseInt(wStr, 10),
+                    height: Number.parseInt(hStr, 10),
+                  };
+                })();
+
+          const maxUnitsPerLine =
+            explicitMaxChars ??
+            computeAutoMaxCharsPerLine(targetDims.width, targetDims.height, fontSize);
+          const wrappedSrt = wrapSrtSubtitles(srtText, maxUnitsPerLine);
+          await fs.writeFile(
+            path.join(workDir, srtFilename),
+            `${wrappedSrt}\n`,
+            'utf-8'
+          );
+
+          const scaleFilter =
+            resolution === 'source'
+              ? 'scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1'
+              : (() => {
+                  const [w, h] = resolution.split('x');
+                  return `scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1`;
+                })();
+
+          const marginLR = targetDims.width < targetDims.height ? 12 : 20;
+          const resolvedFontName =
+            fontName === 'auto'
+              ? process.platform === 'linux'
+                ? 'Unifont-JP'
+                : null
+              : fontName;
+          const fontStylePart = resolvedFontName ? `FontName=${resolvedFontName},` : '';
+          const forceStyle = `${fontStylePart}FontSize=${fontSize},Alignment=${assAlignment},MarginV=${marginV},MarginL=${marginLR},MarginR=${marginLR},Outline=${outline},Shadow=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000`;
+
+          const displayArgs: string[] = ['-hide_banner', '-loglevel', 'error'];
+          const execArgs: string[] = [
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-nostats',
+            '-progress',
+            'pipe:1',
+          ];
+          let vfFilter: string;
+
+          if (animatedGif) {
+            vfFilter = `${scaleFilter},subtitles=${srtFilename}:force_style='${forceStyle}',format=yuv420p`;
+            displayArgs.push('-stream_loop', '-1', '-i', bgFilename);
+            execArgs.push('-stream_loop', '-1', '-i', bgFilename);
+          } else {
+            updateVideoJob(job, {
+              percent: 14,
+              stage: '背景画像を最適化中...',
+            });
+            const scaledBgFilename = 'bg_scaled.jpg';
+            await runProcess(
+              ffmpegBin,
+              [
+                '-hide_banner',
+                '-loglevel',
+                'error',
+                '-i',
+                bgFilename,
+                '-vf',
+                `${scaleFilter},format=yuv420p`,
+                '-q:v',
+                '2',
+                '-frames:v',
+                '1',
+                '-y',
+                scaledBgFilename,
+              ],
+              {
+                cwd: workDir,
+                timeoutMs: 30000,
+                signal: abortController.signal,
+              }
+            );
+
+            const staticFps = fps === 'auto' ? '5' : fps;
+            vfFilter = `subtitles=${srtFilename}:force_style='${forceStyle}',format=yuv420p`;
+            displayArgs.push('-loop', '1', '-framerate', staticFps, '-i', scaledBgFilename);
+            execArgs.push('-loop', '1', '-framerate', staticFps, '-i', scaledBgFilename);
+          }
+
+          const commonTail: string[] = [
+            '-i',
+            audioFilename,
+            '-map',
+            '0:v:0',
+            '-map',
+            '1:a:0',
+            '-vf',
+            vfFilter,
+          ];
+          if (animatedGif && fps !== 'auto') {
+            commonTail.push('-r', fps);
+          }
+          commonTail.push(
+            ...buildVideoCodecArgs(videoCodec, preset, crf, tune, animatedGif),
+            '-pix_fmt',
+            'yuv420p',
+            '-c:a',
+            'aac',
+            '-b:a',
+            audioBitrate
+          );
+          if (faststart) {
+            commonTail.push('-movflags', '+faststart');
+          }
+          if (audioDuration !== null) {
+            commonTail.push('-t', audioDuration.toFixed(3));
+          }
+          commonTail.push('-shortest', '-y', outputFilename);
+
+          displayArgs.push(...commonTail);
+          execArgs.push(...commonTail);
+
+          ffmpegCommandDisplay = `ffmpeg ${displayArgs
+            .map((arg) => (/[\s'":,=]/.test(arg) ? `"${arg}"` : arg))
+            .join(' ')}`;
+
+          updateVideoJob(job, {
+            percent: 16,
+            stage: 'FFmpeg で動画をエンコード中...',
+            detail:
+              audioDuration !== null
+                ? `00:00 / ${formatSecCompact(audioDuration)}`
+                : undefined,
+          });
+
+          let progressBuf = '';
+          let currentOutTimeSec: number | null = null;
+          let currentSpeed = '';
+
+          await runProcess(ffmpegBin, execArgs, {
+            cwd: workDir,
+            timeoutMs: 600000,
+            signal: abortController.signal,
+            captureStdout: false,
+            onStdout: (chunk) => {
+              progressBuf += chunk;
+              const lines = progressBuf.split(/\r?\n/);
+              progressBuf = lines.pop() ?? '';
+
+              for (const rawLine of lines) {
+                const eqIdx = rawLine.indexOf('=');
+                if (eqIdx === -1) continue;
+                const key = rawLine.slice(0, eqIdx).trim();
+                const val = rawLine.slice(eqIdx + 1).trim();
+
+                if (key === 'out_time_us' && val !== 'N/A') {
+                  const us = Number.parseInt(val, 10);
+                  if (Number.isFinite(us) && us >= 0) {
+                    currentOutTimeSec = us / 1_000_000;
+                  }
+                } else if (
+                  key === 'out_time' &&
+                  val !== 'N/A' &&
+                  currentOutTimeSec === null
+                ) {
+                  const parsed = parseClockTimeToSeconds(val);
+                  if (parsed !== null) currentOutTimeSec = parsed;
+                } else if (key === 'speed' && val !== 'N/A') {
+                  currentSpeed = val;
+                } else if (key === 'progress') {
+                  if (val === 'end') {
+                    updateVideoJob(job, {
+                      percent: 98,
+                      stage: 'MP4 ファイルを仕上げ中...',
+                    });
+                  } else if (currentOutTimeSec !== null) {
+                    if (audioDuration && audioDuration > 0) {
+                      const ratio = Math.min(
+                        1,
+                        Math.max(0, currentOutTimeSec / audioDuration)
+                      );
+                      const pct = Math.min(97, Math.round(16 + ratio * 81));
+                      const speedPart = currentSpeed ? ` · ${currentSpeed}` : '';
+                      updateVideoJob(job, {
+                        percent: pct,
+                        stage: 'FFmpeg で動画をエンコード中...',
+                        detail: `${formatSecCompact(currentOutTimeSec)} / ${formatSecCompact(audioDuration)}${speedPart}`,
+                      });
+                    } else {
+                      updateVideoJob(job, {
+                        percent: Math.min(94, job.snapshot.percent + 1),
+                        stage: 'FFmpeg で動画をエンコード中...',
+                        detail: `処理済み ${formatSecCompact(currentOutTimeSec)}`,
+                      });
+                    }
+                  }
+                  currentOutTimeSec = null;
+                }
+              }
+            },
+          });
+
+          job.outputPath = path.join(workDir, outputFilename);
+          const asciiCmd = ffmpegCommandDisplay.replace(/[^\x20-\x7e]/g, '');
+
+          updateVideoJob(job, {
+            status: 'completed',
+            percent: 100,
+            stage: '動画の作成が完了しました',
+            durationSec: audioDuration,
+            appliedMaxChars: maxUnitsPerLine,
+            executedCommand: asciiCmd || null,
+          });
+        } catch (err) {
+          const failedStage = job.snapshot.stage;
+          await cleanupVideoJobFiles(job);
+          if (abortController.signal.aborted) {
+            updateVideoJob(job, {
+              status: 'cancelled',
+              stage: '中止されました',
+              error: '処理がキャンセルされました。',
+            });
+          } else {
+            const baseMessage =
+              err instanceof Error
+                ? err.message
+                : 'FFmpeg による動画作成に失敗しました。';
+            updateVideoJob(job, {
+              status: 'failed',
+              stage: 'エラーが発生しました',
+              error: baseMessage,
+              errorDetails: buildErrorDetails(err, {
+                stage: failedStage,
+                command: ffmpegCommandDisplay || undefined,
+              }),
+            });
+          }
+        }
+      })();
+    }
+  );
+
+  app.get('/api/video/jobs/:jobId/events', (req: Request, res: Response) => {
+    const jobId = String(req.params.jobId ?? '');
+    if (!JOB_ID_PATTERN.test(jobId)) {
+      res.status(400).json({ error: 'ジョブ ID の形式が不正です。' });
+      return;
+    }
+    const job = videoJobs.get(jobId);
+    if (!job) {
+      res.status(404).json({ error: '指定された動画作成ジョブが見つかりません。' });
+      return;
+    }
+    attachSseToJob(res, () => job.snapshot, job.listeners);
+  });
+
+  app.get('/api/video/jobs/:jobId/result', async (req: Request, res: Response) => {
+    const jobId = String(req.params.jobId ?? '');
+    if (!JOB_ID_PATTERN.test(jobId)) {
+      res.status(400).json({ error: 'ジョブ ID の形式が不正です。' });
+      return;
+    }
+    const job = videoJobs.get(jobId);
+    if (!job || job.snapshot.status !== 'completed' || !job.outputPath) {
+      res.status(404).json({ error: '完成した動画ファイルが見つかりません。' });
+      return;
+    }
+
+    try {
+      const stat = await fs.stat(job.outputPath);
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('Content-Disposition', 'attachment; filename="video.mp4"');
+      if (job.snapshot.durationSec !== undefined && job.snapshot.durationSec !== null) {
+        res.setHeader('X-Video-Duration', job.snapshot.durationSec.toFixed(3));
+      }
+      if (job.snapshot.appliedMaxChars) {
+        res.setHeader('X-Video-Max-Chars', String(job.snapshot.appliedMaxChars));
+      }
+      if (job.snapshot.executedCommand) {
+        res.setHeader('X-FFmpeg-Command', job.snapshot.executedCommand);
+      }
+
+      const stream = createReadStream(job.outputPath);
+      const finalize = () => {
+        videoJobs.delete(jobId);
+        void cleanupVideoJobFiles(job);
+      };
+      stream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(500).json({ error: '動画ファイルの読み込みに失敗しました。' });
+        }
+        finalize();
+      });
+      res.on('finish', finalize);
+      res.on('close', finalize);
+      stream.pipe(res);
+    } catch {
+      videoJobs.delete(jobId);
+      await cleanupVideoJobFiles(job);
+      if (!res.headersSent) {
+        res.status(404).json({ error: '完成した動画ファイルが見つかりません。' });
+      }
+    }
+  });
+
+  app.delete('/api/video/jobs/:jobId', async (req: Request, res: Response) => {
+    const jobId = String(req.params.jobId ?? '');
+    if (!JOB_ID_PATTERN.test(jobId)) {
+      res.status(400).json({ error: 'ジョブ ID の形式が不正です。' });
+      return;
+    }
+    const job = videoJobs.get(jobId);
+    if (!job) {
+      res.status(204).end();
+      return;
+    }
+    job.abortController.abort();
+    updateVideoJob(job, {
+      status: 'cancelled',
+      stage: '中止されました',
+    });
+    await cleanupVideoJobFiles(job);
+    videoJobs.delete(jobId);
+    res.status(204).end();
+  });
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');

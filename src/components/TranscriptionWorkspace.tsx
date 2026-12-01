@@ -16,18 +16,21 @@ import {
   FileAudio,
   FileUp,
   Film,
-  Loader2,
   RefreshCw,
   Square,
   Trash2,
   X,
 } from 'lucide-react';
+import { ErrorAlert, type ApiErrorDetails } from './ErrorAlert';
+import { ProgressPanel } from './ProgressPanel';
 import {
   detectSelectedAudioKind,
   fetchTranscriptionEngines,
+  TranscribeApiError,
   transcribeAudioFile,
   type TranscribeEngine,
   type TranscribeFormat,
+  type TranscribeProgressUpdate,
   type TranscriptionEnginesStatus,
   type WhisperLanguage,
   type WhisperModel,
@@ -87,8 +90,9 @@ export function TranscriptionWorkspace({
   const [format, setFormat] = useState<TranscribeFormat>('srt');
 
   const [isTranscribing, setIsTranscribing] = useState(false);
-  const [phase, setPhase] = useState<'compressing' | 'transcribing' | null>(null);
+  const [progress, setProgress] = useState<TranscribeProgressUpdate | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorDetails, setErrorDetails] = useState<ApiErrorDetails | null>(null);
   const [transcriptText, setTranscriptText] = useState('');
   const [lastTranscribedFileName, setLastTranscribedFileName] = useState<string | null>(
     null
@@ -203,8 +207,9 @@ export function TranscriptionWorkspace({
     abortRef.current = controller;
 
     setIsTranscribing(true);
-    setPhase('transcribing');
+    setProgress({ percent: 0, stage: '文字起こしを準備中...' });
     setErrorMessage(null);
+    setErrorDetails(null);
     setCompressedNote(false);
 
     try {
@@ -217,7 +222,7 @@ export function TranscriptionWorkspace({
           whisperModel,
           language: whisperLanguage,
         },
-        (nextPhase) => setPhase(nextPhase),
+        (nextProgress) => setProgress(nextProgress),
         controller.signal
       );
 
@@ -227,22 +232,33 @@ export function TranscriptionWorkspace({
       setCompressedNote(result.compressedFromWav);
       if (!result.text) {
         setErrorMessage('音声から発話を検出できませんでした。別の音声ファイルでお試しください。');
+        setErrorDetails(null);
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
       }
-      const message =
-        err instanceof Error
-          ? err.message
-          : '文字起こしの実行中にエラーが発生しました。';
-      setErrorMessage(message);
+      if (err instanceof TranscribeApiError) {
+        setErrorMessage(err.message);
+        setErrorDetails(err.details);
+      } else {
+        const message =
+          err instanceof Error
+            ? err.message
+            : '文字起こしの実行中にエラーが発生しました。';
+        setErrorMessage(message);
+        setErrorDetails(
+          err instanceof Error
+            ? { stage: '文字起こし', rawMessage: err.message }
+            : null
+        );
+      }
     } finally {
       if (abortRef.current === controller) {
         abortRef.current = null;
       }
       setIsTranscribing(false);
-      setPhase(null);
+      setProgress(null);
     }
   };
 
@@ -250,7 +266,7 @@ export function TranscriptionWorkspace({
     abortRef.current?.abort();
     abortRef.current = null;
     setIsTranscribing(false);
-    setPhase(null);
+    setProgress(null);
   };
 
   const handleCopy = async () => {
@@ -607,29 +623,14 @@ export function TranscriptionWorkspace({
 
             <div className="flex items-center gap-2 shrink-0">
               {isTranscribing ? (
-                <>
-                  <span className="inline-flex items-center gap-2 text-xs text-[#4B5563] mr-1 whitespace-nowrap">
-                    <Loader2
-                      className="w-3.5 h-3.5 animate-spin text-[#0F8A5F]"
-                      aria-hidden="true"
-                    />
-                    <span>
-                      {phase === 'compressing'
-                        ? '大容量 WAV を圧縮中...'
-                        : engine === 'whisper'
-                          ? 'ローカル Whisper で文字起こし中...'
-                          : '文字起こしを実行中...'}
-                    </span>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleCancel}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#DC2626] bg-white border border-[#FCA5A5] rounded-lg hover:bg-[#FEF2F2] transition-colors whitespace-nowrap"
-                  >
-                    <Square className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>中止</span>
-                  </button>
-                </>
+                <button
+                  type="button"
+                  onClick={handleCancel}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#DC2626] bg-white border border-[#FCA5A5] rounded-lg hover:bg-[#FEF2F2] transition-colors whitespace-nowrap"
+                >
+                  <Square className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>中止</span>
+                </button>
               ) : (
                 <button
                   type="button"
@@ -644,17 +645,16 @@ export function TranscriptionWorkspace({
             </div>
           </div>
 
+          {isTranscribing && progress && (
+            <ProgressPanel
+              percent={progress.percent}
+              stage={progress.stage}
+              detail={progress.detail}
+            />
+          )}
+
           {errorMessage && (
-            <div
-              role="alert"
-              className="flex items-start gap-2.5 p-3.5 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#991B1B]"
-            >
-              <AlertCircle
-                className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5"
-                aria-hidden="true"
-              />
-              <p className="leading-relaxed whitespace-pre-wrap">{errorMessage}</p>
-            </div>
+            <ErrorAlert message={errorMessage} details={errorDetails} />
           )}
 
           {compressedNote && !errorMessage && (
