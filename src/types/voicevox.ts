@@ -81,5 +81,6 @@ export interface SynthesisJob {
   errorMessage?: string;
 }
 
-export type ActiveTab = 'synthesis' | 'speakers' | 'apis';
+export type ActiveTab = 'synthesis' | 'transcribe' | 'video' | 'speakers' | 'apis';
 export type FilenameSeparator = '' | '_';
+export type AudioFormat = 'wav' | 'mp3';

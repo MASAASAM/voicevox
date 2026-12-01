@@ -1,6 +1,8 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
   AudioWaveform,
+  FileAudio,
+  Film,
   Users,
   Code2,
   RefreshCw,
@@ -56,6 +58,8 @@ export function Sidebar({
     icon: typeof AudioWaveform;
   }[] = [
     { id: 'synthesis', label: '音声作成', icon: AudioWaveform },
+    { id: 'transcribe', label: '文字起こし', icon: FileAudio },
+    { id: 'video', label: '動画作成', icon: Film },
     { id: 'speakers', label: '話者・スタイル', count: speakerCount, icon: Users },
     { id: 'apis', label: '利用可能なAPI', count: apiCount, icon: Code2 },
   ];

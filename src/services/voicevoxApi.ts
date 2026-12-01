@@ -1,5 +1,7 @@
+import { Mp3Encoder } from '@breezystack/lamejs';
 import type {
   ApiEndpoint,
+  AudioFormat,
   AudioQuery,
   FilenameSeparator,
   ResolvedEndpoints,
@@ -462,12 +464,13 @@ export function buildAudioFilename(
   text: string,
   speakerName: string,
   receivedAt: Date,
-  separator: FilenameSeparator = ''
+  separator: FilenameSeparator = '',
+  format: AudioFormat = 'wav'
 ): string {
   const safeText = sanitizeFilenameSegment(text, 60);
   const safeSpeaker = sanitizeFilenameSegment(speakerName, 40);
   const dateStamp = formatDateYYYYMMDD(receivedAt);
-  return `${dateStamp}${separator}${safeText}${separator}${safeSpeaker}.wav`;
+  return `${dateStamp}${separator}${safeText}${separator}${safeSpeaker}.${format}`;
 }
 
 export function triggerBrowserDownload(blobUrl: string, filename: string): void {
@@ -650,6 +653,86 @@ export async function mergeWavBlobs(blobs: Blob[]): Promise<Blob> {
   } finally {
     await audioCtx.close();
   }
+}
+
+export async function convertWavBlobToMp3(
+  wavBlob: Blob,
+  kbps = 128
+): Promise<Blob> {
+  const arrayBuffer = await wavBlob.arrayBuffer();
+  const parsed = parseWavBuffer(arrayBuffer);
+
+  let sampleRate: number;
+  let numChannels: 1 | 2;
+  let leftSamples: Int16Array;
+  let rightSamples: Int16Array | undefined;
+
+  if (parsed && parsed.bitsPerSample === 16) {
+    sampleRate = parsed.sampleRate;
+    numChannels = parsed.numChannels >= 2 ? 2 : 1;
+    const view = new DataView(
+      parsed.pcmBytes.buffer,
+      parsed.pcmBytes.byteOffset,
+      parsed.pcmBytes.byteLength
+    );
+    const bytesPerFrame = parsed.numChannels * 2;
+    const frameCount = Math.floor(parsed.pcmBytes.byteLength / bytesPerFrame);
+    leftSamples = new Int16Array(frameCount);
+    if (numChannels === 2) {
+      rightSamples = new Int16Array(frameCount);
+    }
+
+    for (let i = 0; i < frameCount; i++) {
+      const base = i * bytesPerFrame;
+      leftSamples[i] = view.getInt16(base, true);
+      if (rightSamples) {
+        rightSamples[i] = view.getInt16(base + 2, true);
+      }
+    }
+  } else {
+    const audioCtx = new AudioContext();
+    try {
+      const decoded = await audioCtx.decodeAudioData(arrayBuffer.slice(0));
+      sampleRate = decoded.sampleRate;
+      numChannels = decoded.numberOfChannels >= 2 ? 2 : 1;
+      const toInt16 = (channel: Float32Array): Int16Array => {
+        const out = new Int16Array(channel.length);
+        for (let i = 0; i < channel.length; i++) {
+          const s = Math.max(-1, Math.min(1, channel[i]));
+          out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+        }
+        return out;
+      };
+      leftSamples = toInt16(decoded.getChannelData(0));
+      if (numChannels === 2) {
+        rightSamples = toInt16(decoded.getChannelData(1));
+      }
+    } finally {
+      await audioCtx.close();
+    }
+  }
+
+  const encoder = new Mp3Encoder(numChannels, sampleRate, kbps);
+  const blockSize = 1152;
+  const mp3Chunks: BlobPart[] = [];
+
+  for (let i = 0; i < leftSamples.length; i += blockSize) {
+    const leftChunk = leftSamples.subarray(i, i + blockSize);
+    const encoded =
+      numChannels === 2 && rightSamples
+        ? encoder.encodeBuffer(leftChunk, rightSamples.subarray(i, i + blockSize))
+        : encoder.encodeBuffer(leftChunk);
+    if (encoded.length > 0) {
+      mp3Chunks.push(new Uint8Array(encoded));
+    }
+  }
+
+  const flushed = encoder.flush();
+  if (flushed.length > 0) {
+    mp3Chunks.push(new Uint8Array(flushed));
+  }
+
+  return new Blob(mp3Chunks, { type: 'audio/mpeg' });
 }
 
 export function downloadLocalBridgeScript(allowedOrigin: string): void {

@@ -23,6 +23,7 @@ import {
   Layers,
 } from 'lucide-react';
 import type {
+  AudioFormat,
   ConnectionState,
   FilenameSeparator,
   ResolvedEndpoints,
@@ -50,6 +51,8 @@ interface SynthesisWorkspaceProps {
   onTextChange: (value: string) => void;
   filenameSeparator: FilenameSeparator;
   onSeparatorChange: (sep: FilenameSeparator) => void;
+  audioFormat: AudioFormat;
+  onAudioFormatChange: (format: AudioFormat) => void;
   voiceParams: VoiceParams;
   onVoiceParamsChange: (next: VoiceParams) => void;
   onResetVoiceParams: () => void;
@@ -101,6 +104,8 @@ export function SynthesisWorkspace({
   onTextChange,
   filenameSeparator,
   onSeparatorChange,
+  audioFormat,
+  onAudioFormatChange,
   voiceParams,
   onVoiceParamsChange,
   onResetVoiceParams,
@@ -251,9 +256,10 @@ export function SynthesisWorkspace({
       sampleText,
       firstSpeakerName,
       new Date(),
-      filenameSeparator
+      filenameSeparator,
+      audioFormat
     );
-  }, [nonEmptyLines, activeResolvedSlots, filenameSeparator]);
+  }, [nonEmptyLines, activeResolvedSlots, filenameSeparator, audioFormat]);
 
   const canSynthesize =
     connectionState === 'connected' &&
@@ -827,8 +833,8 @@ export function SynthesisWorkspace({
             </div>
           )}
 
-          {/* Filename Preview & Separator Option */}
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pt-1 text-xs text-[#4B5563]">
+          {/* Filename Preview, Format & Separator Options */}
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pt-1 text-xs text-[#4B5563]">
             <div className="flex items-center gap-2 min-w-0">
               <span className="shrink-0 text-[#6B7280]">保存ファイル名例:</span>
               <span
@@ -839,35 +845,73 @@ export function SynthesisWorkspace({
               </span>
             </div>
 
-            <div className="flex items-center gap-3 shrink-0">
-              <span className="text-[#6B7280]">区切り文字:</span>
-              <div
-                role="group"
-                aria-label="ファイル名区切り文字"
-                className="inline-flex items-center p-0.5 bg-[#F3F4F6] rounded-md"
-              >
-                <button
-                  type="button"
-                  onClick={() => onSeparatorChange('')}
-                  className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
-                    filenameSeparator === ''
-                      ? 'bg-white text-[#111827] shadow-xs'
-                      : 'text-[#6B7280] hover:text-[#111827]'
-                  }`}
+            <div className="flex flex-wrap items-center gap-4 shrink-0">
+              <div className="flex items-center gap-2">
+                <span className="text-[#6B7280]">形式:</span>
+                <div
+                  role="group"
+                  aria-label="保存ファイル形式"
+                  className="inline-flex items-center p-0.5 bg-[#F3F4F6] rounded-md"
                 >
-                  連結（標準）
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSeparatorChange('_')}
-                  className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
-                    filenameSeparator === '_'
-                      ? 'bg-white text-[#111827] shadow-xs'
-                      : 'text-[#6B7280] hover:text-[#111827]'
-                  }`}
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => onAudioFormatChange('wav')}
+                    className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap disabled:opacity-50 ${
+                      audioFormat === 'wav'
+                        ? 'bg-white text-[#111827] shadow-xs'
+                        : 'text-[#6B7280] hover:text-[#111827]'
+                    }`}
+                  >
+                    WAV
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => onAudioFormatChange('mp3')}
+                    className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap disabled:opacity-50 ${
+                      audioFormat === 'mp3'
+                        ? 'bg-white text-[#111827] shadow-xs'
+                        : 'text-[#6B7280] hover:text-[#111827]'
+                    }`}
+                  >
+                    MP3
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="text-[#6B7280]">区切り文字:</span>
+                <div
+                  role="group"
+                  aria-label="ファイル名区切り文字"
+                  className="inline-flex items-center p-0.5 bg-[#F3F4F6] rounded-md"
                 >
-                  _ 区切り
-                </button>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => onSeparatorChange('')}
+                    className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap disabled:opacity-50 ${
+                      filenameSeparator === ''
+                        ? 'bg-white text-[#111827] shadow-xs'
+                        : 'text-[#6B7280] hover:text-[#111827]'
+                    }`}
+                  >
+                    連結（標準）
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => onSeparatorChange('_')}
+                    className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap disabled:opacity-50 ${
+                      filenameSeparator === '_'
+                        ? 'bg-white text-[#111827] shadow-xs'
+                        : 'text-[#6B7280] hover:text-[#111827]'
+                    }`}
+                  >
+                    _ 区切り
+                  </button>
+                </div>
               </div>
             </div>
           </div>

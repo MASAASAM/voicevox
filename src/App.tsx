@@ -3,6 +3,7 @@ import { RefreshCw, ArrowLeft } from 'lucide-react';
 import type {
   ActiveTab,
   ApiEndpoint,
+  AudioFormat,
   ConnectionState,
   FilenameSeparator,
   ResolvedEndpoints,
@@ -16,6 +17,7 @@ import {
   DEFAULT_VOICEVOX_URL,
   applySpeakerPriority,
   buildAudioFilename,
+  convertWavBlobToMp3,
   createAudioQuery,
   fetchAvailableApis,
   fetchPrioritySpeakers,
@@ -28,6 +30,11 @@ import {
 } from './services/voicevoxApi';
 import { Sidebar } from './components/Sidebar';
 import { SynthesisWorkspace } from './components/SynthesisWorkspace';
+import { TranscriptionWorkspace } from './components/TranscriptionWorkspace';
+import {
+  VideoCreatorWorkspace,
+  type ImportedVideoFiles,
+} from './components/VideoCreatorWorkspace';
 import { SpeakersDirectory } from './components/SpeakersDirectory';
 import { ApiDirectory } from './components/ApiDirectory';
 
@@ -54,6 +61,8 @@ const INITIAL_SPEAKER_SLOTS: SpeakerSlot[] = [
 
 const TAB_LABELS: Record<ActiveTab, string> = {
   synthesis: '音声作成',
+  transcribe: '文字起こし',
+  video: '動画作成',
   speakers: '話者・スタイル一覧',
   apis: '利用可能なAPI一覧',
 };
@@ -80,6 +89,7 @@ export default function App() {
   const [textInput, setTextInput] = useState<string>('');
   const [filenameSeparator, setFilenameSeparator] =
     useState<FilenameSeparator>('');
+  const [audioFormat, setAudioFormat] = useState<AudioFormat>('wav');
   const [voiceParams, setVoiceParams] =
     useState<VoiceParams>(DEFAULT_VOICE_PARAMS);
 
@@ -102,6 +112,8 @@ export default function App() {
   const [testError, setTestError] = useState<string | null>(null);
   const [jobs, setJobs] = useState<SynthesisJob[]>([]);
   const [playingJobId, setPlayingJobId] = useState<string | null>(null);
+  const [importedVideoFiles, setImportedVideoFiles] =
+    useState<ImportedVideoFiles | null>(null);
 
   const connectAbortRef = useRef<AbortController | null>(null);
   const synthesisAbortRef = useRef<AbortController | null>(null);
@@ -622,14 +634,17 @@ export default function App() {
           controller.signal
         );
 
-        // Step C: Build filename ("YYYYMMDD"+"テキスト名"+"話者名".wav) and save to Downloads
+        // Step C: Convert to MP3 if selected, build filename, and save to Downloads
+        const outputBlob =
+          audioFormat === 'mp3' ? await convertWavBlobToMp3(blob) : blob;
         const filename = buildAudioFilename(
           job.text,
           job.speakerName,
           receivedAt,
-          filenameSeparator
+          filenameSeparator,
+          audioFormat
         );
-        const audioUrl = URL.createObjectURL(blob);
+        const audioUrl = URL.createObjectURL(outputBlob);
         createdUrlsRef.current.add(audioUrl);
 
         triggerBrowserDownload(audioUrl, filename);
@@ -661,6 +676,7 @@ export default function App() {
     setGenerationProgress(null);
     synthesisAbortRef.current = null;
   }, [
+    audioFormat,
     baseUrl,
     filenameSeparator,
     resolvedEndpoints.audioQueryPath,
@@ -814,14 +830,19 @@ export default function App() {
         return;
       }
 
-      const mergedBlob = await mergeWavBlobs(blobs);
+      const mergedWavBlob = await mergeWavBlobs(blobs);
+      const outputBlob =
+        audioFormat === 'mp3'
+          ? await convertWavBlobToMp3(mergedWavBlob)
+          : mergedWavBlob;
       const filename = buildAudioFilename(
         textSummary,
         speakerSummary,
         lastReceivedAt,
-        filenameSeparator
+        filenameSeparator,
+        audioFormat
       );
-      const audioUrl = URL.createObjectURL(mergedBlob);
+      const audioUrl = URL.createObjectURL(outputBlob);
       createdUrlsRef.current.add(audioUrl);
 
       triggerBrowserDownload(audioUrl, filename);
@@ -849,6 +870,7 @@ export default function App() {
       synthesisAbortRef.current = null;
     }
   }, [
+    audioFormat,
     baseUrl,
     filenameSeparator,
     resolvedEndpoints.audioQueryPath,
@@ -934,6 +956,8 @@ export default function App() {
               onTextChange={setTextInput}
               filenameSeparator={filenameSeparator}
               onSeparatorChange={setFilenameSeparator}
+              audioFormat={audioFormat}
+              onAudioFormatChange={setAudioFormat}
               voiceParams={voiceParams}
               onVoiceParamsChange={setVoiceParams}
               onResetVoiceParams={() => setVoiceParams(DEFAULT_VOICE_PARAMS)}
@@ -957,6 +981,27 @@ export default function App() {
               baseUrl={baseUrl}
             />
           )}
+
+          <div className={activeTab === 'transcribe' ? '' : 'hidden'}>
+            <TranscriptionWorkspace
+              onSendToSynthesis={(text) => {
+                setTextInput(text);
+                setActiveTab('synthesis');
+              }}
+              onSendToVideo={({ audioFile, srtFile }) => {
+                setImportedVideoFiles({
+                  id: Date.now(),
+                  audioFile,
+                  srtFile,
+                });
+                setActiveTab('video');
+              }}
+            />
+          </div>
+
+          <div className={activeTab === 'video' ? '' : 'hidden'}>
+            <VideoCreatorWorkspace importedFiles={importedVideoFiles} />
+          </div>
 
           {activeTab === 'speakers' && (
             <SpeakersDirectory
