@@ -33,7 +33,7 @@ const DEFAULT_VOICE_PARAMS: VoiceParams = {
   intonationScale: 1.0,
   volumeScale: 1.0,
   prePhonemeLength: 0.1,
-  postPhonemeLength: 0.1,
+  postPhonemeLength: 1.0,
 };
 
 const DEFAULT_ENDPOINTS: ResolvedEndpoints = {
@@ -337,14 +337,6 @@ export default function App() {
       );
     };
 
-    const isCustomParams =
-      voiceParams.speedScale !== 1.0 ||
-      voiceParams.pitchScale !== 0.0 ||
-      voiceParams.intonationScale !== 1.0 ||
-      voiceParams.volumeScale !== 1.0 ||
-      voiceParams.prePhonemeLength !== 0.1 ||
-      voiceParams.postPhonemeLength !== 0.1;
-
     const safePreSilence =
       Number.isFinite(voiceParams.prePhonemeLength) &&
       voiceParams.prePhonemeLength >= 0
@@ -354,7 +346,7 @@ export default function App() {
       Number.isFinite(voiceParams.postPhonemeLength) &&
       voiceParams.postPhonemeLength >= 0
         ? voiceParams.postPhonemeLength
-        : 0.1;
+        : 1.0;
 
     for (let i = 0; i < newJobs.length; i++) {
       const job = newJobs[i];
@@ -376,17 +368,15 @@ export default function App() {
           controller.signal
         );
 
-        const synthesisPayload = isCustomParams
-          ? {
-              ...query,
-              speedScale: voiceParams.speedScale,
-              pitchScale: voiceParams.pitchScale,
-              intonationScale: voiceParams.intonationScale,
-              volumeScale: voiceParams.volumeScale,
-              prePhonemeLength: safePreSilence,
-              postPhonemeLength: safePostSilence,
-            }
-          : query;
+        const synthesisPayload = {
+          ...query,
+          speedScale: voiceParams.speedScale,
+          pitchScale: voiceParams.pitchScale,
+          intonationScale: voiceParams.intonationScale,
+          volumeScale: voiceParams.volumeScale,
+          prePhonemeLength: safePreSilence,
+          postPhonemeLength: safePostSilence,
+        };
 
         // Step B: Synthesize WAV audio using the received AudioQuery
         updateJob(job.id, { status: 'synthesizing' });

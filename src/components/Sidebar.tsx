@@ -7,6 +7,8 @@ import {
   CheckCircle2,
   AlertCircle,
   Loader2,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import type { ActiveTab, ConnectionState } from '../types/voicevox';
 
@@ -36,6 +38,7 @@ export function Sidebar({
   engineVersion,
 }: SidebarProps) {
   const [urlInput, setUrlInput] = useState(baseUrl);
+  const [showConnection, setShowConnection] = useState(false);
 
   useEffect(() => {
     setUrlInput(baseUrl);
@@ -102,83 +105,101 @@ export function Sidebar({
         </nav>
       </div>
 
-      {/* Engine Connection Panel */}
-      <div className="p-4 border-t border-[#E5E7EB] space-y-4">
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-medium text-[#4B5563]">エンジン接続</span>
-            <span className="inline-flex items-center gap-1.5 font-medium">
-              {connectionState === 'connected' && (
-                <>
-                  <CheckCircle2 className="w-3.5 h-3.5 text-[#16A34A]" aria-hidden="true" />
-                  <span className="text-[#16A34A]">
-                    {viaProxy ? '接続済み (プロキシ)' : '接続済み'}
-                  </span>
-                </>
-              )}
-              {connectionState === 'connecting' && (
-                <>
-                  <Loader2 className="w-3.5 h-3.5 text-[#4B5563] animate-spin" aria-hidden="true" />
-                  <span className="text-[#4B5563]">接続中</span>
-                </>
-              )}
-              {connectionState === 'error' && (
-                <>
-                  <AlertCircle className="w-3.5 h-3.5 text-[#DC2626]" aria-hidden="true" />
-                  <span className="text-[#DC2626]">未接続</span>
-                </>
-              )}
-              {connectionState === 'idle' && (
-                <span className="text-[#6B7280]">待機中</span>
-              )}
-            </span>
-          </div>
+      {/* Collapsible Engine Connection Panel */}
+      <div className="border-t border-[#E5E7EB]">
+        <button
+          type="button"
+          onClick={() => setShowConnection((prev) => !prev)}
+          aria-expanded={showConnection}
+          aria-controls="engine-connection-panel"
+          className="w-full px-4 py-3.5 flex items-center justify-between gap-2 text-xs hover:bg-[#F9FAFB] transition-colors"
+        >
+          <span className="font-medium text-[#4B5563] whitespace-nowrap">
+            エンジン接続
+          </span>
+          <span className="inline-flex items-center gap-1.5 font-medium min-w-0">
+            {connectionState === 'connected' && (
+              <>
+                <CheckCircle2 className="w-3.5 h-3.5 text-[#16A34A] shrink-0" aria-hidden="true" />
+                <span className="text-[#16A34A] truncate">
+                  {viaProxy ? '接続済み (プロキシ)' : '接続済み'}
+                </span>
+              </>
+            )}
+            {connectionState === 'connecting' && (
+              <>
+                <Loader2 className="w-3.5 h-3.5 text-[#4B5563] animate-spin shrink-0" aria-hidden="true" />
+                <span className="text-[#4B5563] whitespace-nowrap">接続中</span>
+              </>
+            )}
+            {connectionState === 'error' && (
+              <>
+                <AlertCircle className="w-3.5 h-3.5 text-[#DC2626] shrink-0" aria-hidden="true" />
+                <span className="text-[#DC2626] whitespace-nowrap">未接続</span>
+              </>
+            )}
+            {connectionState === 'idle' && (
+              <span className="text-[#6B7280] whitespace-nowrap">待機中</span>
+            )}
+            {showConnection ? (
+              <ChevronUp className="w-3.5 h-3.5 text-[#6B7280] shrink-0 ml-0.5" aria-hidden="true" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5 text-[#6B7280] shrink-0 ml-0.5" aria-hidden="true" />
+            )}
+          </span>
+        </button>
 
-          <form onSubmit={handleSubmit} className="space-y-2">
-            <label htmlFor="engine-url-input" className="sr-only">
-              VOICEVOX Engine URL
-            </label>
-            <input
-              id="engine-url-input"
-              type="url"
-              value={urlInput}
-              onChange={(e) => setUrlInput(e.target.value)}
-              placeholder="http://127.0.0.1:50021 または https://...trycloudflare.com"
-              className="w-full px-3 py-2 text-xs font-mono bg-[#F8F9FA] border border-[#E5E7EB] rounded-lg text-[#111827] placeholder:text-[#9CA3AF] focus:bg-white focus:border-[#0F8A5F] focus:outline-none transition-colors"
-            />
-            <button
-              type="submit"
-              disabled={connectionState === 'connecting'}
-              className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-[#374151] bg-white border border-[#D1D5DB] rounded-lg hover:bg-[#F9FAFB] disabled:opacity-50 transition-colors whitespace-nowrap"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 ${connectionState === 'connecting' ? 'animate-spin' : ''}`}
-                aria-hidden="true"
+        {showConnection && (
+          <div
+            id="engine-connection-panel"
+            className="px-4 pb-4 pt-3 border-t border-[#F3F4F6] space-y-4"
+          >
+            <form onSubmit={handleSubmit} className="space-y-2">
+              <label htmlFor="engine-url-input" className="sr-only">
+                VOICEVOX Engine URL
+              </label>
+              <input
+                id="engine-url-input"
+                type="url"
+                value={urlInput}
+                onChange={(e) => setUrlInput(e.target.value)}
+                placeholder="http://127.0.0.1:50021 または https://...trycloudflare.com"
+                className="w-full px-3 py-2 text-xs font-mono bg-[#F8F9FA] border border-[#E5E7EB] rounded-lg text-[#111827] placeholder:text-[#9CA3AF] focus:bg-white focus:border-[#0F8A5F] focus:outline-none transition-colors"
               />
-              <span>再接続・再取得</span>
-            </button>
-          </form>
-        </div>
+              <button
+                type="submit"
+                disabled={connectionState === 'connecting'}
+                className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-[#374151] bg-white border border-[#D1D5DB] rounded-lg hover:bg-[#F9FAFB] disabled:opacity-50 transition-colors whitespace-nowrap"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${connectionState === 'connecting' ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>再接続・再取得</span>
+              </button>
+            </form>
 
-        {/* Clean Unboxed Real Counts */}
-        <div className="pt-3 border-t border-[#F3F4F6] text-xs text-[#6B7280] space-y-1">
-          <div className="flex items-center justify-between">
-            <span>取得済みAPI</span>
-            <span className="font-mono tabular-nums text-[#111827]">{apiCount}</span>
-          </div>
-          <div className="flex items-center justify-between">
-            <span>話者 / スタイル</span>
-            <span className="font-mono tabular-nums text-[#111827]">
-              {speakerCount} / {styleCount}
-            </span>
-          </div>
-          {engineVersion && (
-            <div className="flex items-center justify-between">
-              <span>エンジンバージョン</span>
-              <span className="font-mono tabular-nums text-[#111827]">{engineVersion}</span>
+            {/* Clean Unboxed Real Counts */}
+            <div className="pt-3 border-t border-[#F3F4F6] text-xs text-[#6B7280] space-y-1">
+              <div className="flex items-center justify-between">
+                <span>取得済みAPI</span>
+                <span className="font-mono tabular-nums text-[#111827]">{apiCount}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span>話者 / スタイル</span>
+                <span className="font-mono tabular-nums text-[#111827]">
+                  {speakerCount} / {styleCount}
+                </span>
+              </div>
+              {engineVersion && (
+                <div className="flex items-center justify-between">
+                  <span>エンジンバージョン</span>
+                  <span className="font-mono tabular-nums text-[#111827]">{engineVersion}</span>
+                </div>
+              )}
             </div>
-          )}
-        </div>
+          </div>
+        )}
       </div>
     </aside>
   );

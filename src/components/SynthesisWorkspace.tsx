@@ -101,6 +101,7 @@ export function SynthesisWorkspace({
   resolvedEndpoints,
   baseUrl,
 }: SynthesisWorkspaceProps) {
+  const [showSpeakers, setShowSpeakers] = useState(false);
   const [showParams, setShowParams] = useState(false);
   const [connectMethod, setConnectMethod] = useState<'tunnel' | 'bridge'>('tunnel');
   const [tunnelUrlInput, setTunnelUrlInput] = useState('');
@@ -472,131 +473,179 @@ export function SynthesisWorkspace({
 
       {/* Primary Synthesis Panel */}
       <section className="bg-white border border-[#E5E7EB] rounded-xl overflow-hidden">
-        {/* Step 1: 3 Speaker & Style Slots */}
-        <div className="p-6 border-b border-[#E5E7EB] space-y-5">
-          <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-2">
-            <h1 className="text-lg font-semibold text-[#111827] tracking-tight">
-              話者とスタイルの選択（3名設定・改行ごとに順番に使用）
-            </h1>
-            <div className="text-xs text-[#6B7280] tabular-nums">
-              {connectionState === 'connecting' ? (
-                <span>話者一覧を取得中...</span>
-              ) : activeResolvedSlots.length > 0 ? (
-                <span>
+        {/* Step 1: Collapsible 3 Speaker & Style Slots Accordion */}
+        <div className="border-b border-[#E5E7EB]">
+          <button
+            type="button"
+            onClick={() => setShowSpeakers((prev) => !prev)}
+            aria-expanded={showSpeakers}
+            aria-controls="speaker-accordion-panel"
+            className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-[#F9FAFB] transition-colors"
+          >
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                <h1 className="text-base font-semibold text-[#111827] tracking-tight">
+                  話者とスタイルの選択
+                </h1>
+                <span className="text-xs text-[#6B7280] tabular-nums">
+                  {connectionState === 'connecting' ? (
+                    '話者一覧を取得中...'
+                  ) : activeResolvedSlots.length > 0 ? (
+                    <>
+                      {activeResolvedSlots.length}名設定中 · 改行ごとに順番に使用
+                    </>
+                  ) : (
+                    '話者未取得'
+                  )}
+                </span>
+              </div>
+
+              {!showSpeakers && activeResolvedSlots.length > 0 && (
+                <p className="text-xs text-[#4B5563] truncate">
+                  {activeResolvedSlots
+                    .map(
+                      (s) =>
+                        `話者${s.slotNumber}: ${s.speaker.name}（${s.style.name}）`
+                    )
+                    .join(' · ')}
+                </p>
+              )}
+            </div>
+
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#4B5563] whitespace-nowrap shrink-0">
+              <span>{showSpeakers ? '閉じる' : '設定を開く'}</span>
+              {showSpeakers ? (
+                <ChevronUp className="w-4 h-4 text-[#6B7280]" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-[#6B7280]" aria-hidden="true" />
+              )}
+            </span>
+          </button>
+
+          {showSpeakers && (
+            <div
+              id="speaker-accordion-panel"
+              className="px-6 pb-6 pt-4 border-t border-[#F3F4F6] space-y-4"
+            >
+              {activeResolvedSlots.length > 0 && (
+                <div className="text-xs text-[#6B7280] tabular-nums">
                   使用順:{' '}
                   {activeResolvedSlots
                     .map((s) => `話者${s.slotNumber}`)
                     .join(' → ')}
                   {activeResolvedSlots.length > 1 ? ' → 繰り返し' : ''}
-                </span>
-              ) : (
-                <span>話者未取得</span>
-              )}
-            </div>
-          </div>
-
-          <div className="divide-y divide-[#F3F4F6]">
-            {speakerSlots.map((slot) => {
-              const slotSpeaker =
-                speakers.find((s) => s.speaker_uuid === slot.speakerUuid) ?? null;
-              const slotStyles = slotSpeaker?.styles ?? [];
-              const isSkipped = slot.slotNumber > 1 && slot.speakerUuid === '';
-
-              return (
-                <div
-                  key={slot.slotNumber}
-                  className="py-3.5 first:pt-0 last:pb-0 grid grid-cols-1 md:grid-cols-[120px_1fr_1fr] gap-3 md:gap-4 items-center"
-                >
-                  <div className="flex items-baseline gap-2">
-                    <span className="font-mono text-xs tabular-nums text-[#6B7280]">
-                      0{slot.slotNumber}.
-                    </span>
-                    <span className="text-sm font-semibold text-[#111827]">
-                      話者 {slot.slotNumber}
-                    </span>
-                  </div>
-
-                  {/* Speaker Select */}
-                  <div className="space-y-1">
-                    <label
-                      htmlFor={`speaker-select-${slot.slotNumber}`}
-                      className="block text-[11px] font-medium text-[#6B7280]"
-                    >
-                      話者 (Speaker)
-                    </label>
-                    <select
-                      id={`speaker-select-${slot.slotNumber}`}
-                      value={slot.speakerUuid}
-                      onChange={(e) =>
-                        onSlotSpeakerChange(slot.slotNumber, e.target.value)
-                      }
-                      disabled={speakers.length === 0 || isGenerating}
-                      className="w-full h-10 px-3 text-sm text-[#111827] bg-white border border-[#D1D5DB] rounded-lg focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6] disabled:text-[#9CA3AF] transition-colors"
-                    >
-                      {speakers.length === 0 ? (
-                        <option value="">
-                          {connectionState === 'connecting'
-                            ? '話者を取得中...'
-                            : '話者が見つかりません'}
-                        </option>
-                      ) : (
-                        <>
-                          {slot.slotNumber > 1 && (
-                            <option value="">使用しない（スキップ）</option>
-                          )}
-                          {speakers.map((speaker) => (
-                            <option
-                              key={speaker.speaker_uuid}
-                              value={speaker.speaker_uuid}
-                            >
-                              {speaker.name}（{speaker.styles.length}スタイル）
-                            </option>
-                          ))}
-                        </>
-                      )}
-                    </select>
-                  </div>
-
-                  {/* Style Select */}
-                  <div className="space-y-1">
-                    <label
-                      htmlFor={`style-select-${slot.slotNumber}`}
-                      className="block text-[11px] font-medium text-[#6B7280]"
-                    >
-                      スタイル (Style)
-                    </label>
-                    <select
-                      id={`style-select-${slot.slotNumber}`}
-                      value={
-                        !isSkipped && slot.styleId !== null
-                          ? String(slot.styleId)
-                          : ''
-                      }
-                      onChange={(e) =>
-                        onSlotStyleChange(slot.slotNumber, Number(e.target.value))
-                      }
-                      disabled={
-                        isSkipped || slotStyles.length === 0 || isGenerating
-                      }
-                      className="w-full h-10 px-3 text-sm text-[#111827] bg-white border border-[#D1D5DB] rounded-lg focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6] disabled:text-[#9CA3AF] transition-colors"
-                    >
-                      {isSkipped ? (
-                        <option value="">—</option>
-                      ) : slotStyles.length === 0 ? (
-                        <option value="">スタイルを選択</option>
-                      ) : (
-                        slotStyles.map((style) => (
-                          <option key={style.id} value={String(style.id)}>
-                            {style.name}（ID: {style.id}）
-                          </option>
-                        ))
-                      )}
-                    </select>
-                  </div>
                 </div>
-              );
-            })}
-          </div>
+              )}
+
+              <div className="divide-y divide-[#F3F4F6]">
+                {speakerSlots.map((slot) => {
+                  const slotSpeaker =
+                    speakers.find((s) => s.speaker_uuid === slot.speakerUuid) ??
+                    null;
+                  const slotStyles = slotSpeaker?.styles ?? [];
+                  const isSkipped =
+                    slot.slotNumber > 1 && slot.speakerUuid === '';
+
+                  return (
+                    <div
+                      key={slot.slotNumber}
+                      className="py-3.5 first:pt-0 last:pb-0 grid grid-cols-1 md:grid-cols-[120px_1fr_1fr] gap-3 md:gap-4 items-center"
+                    >
+                      <div className="flex items-baseline gap-2">
+                        <span className="font-mono text-xs tabular-nums text-[#6B7280]">
+                          0{slot.slotNumber}.
+                        </span>
+                        <span className="text-sm font-semibold text-[#111827]">
+                          話者 {slot.slotNumber}
+                        </span>
+                      </div>
+
+                      {/* Speaker Select */}
+                      <div className="space-y-1">
+                        <label
+                          htmlFor={`speaker-select-${slot.slotNumber}`}
+                          className="block text-[11px] font-medium text-[#6B7280]"
+                        >
+                          話者 (Speaker)
+                        </label>
+                        <select
+                          id={`speaker-select-${slot.slotNumber}`}
+                          value={slot.speakerUuid}
+                          onChange={(e) =>
+                            onSlotSpeakerChange(slot.slotNumber, e.target.value)
+                          }
+                          disabled={speakers.length === 0 || isGenerating}
+                          className="w-full h-10 px-3 text-sm text-[#111827] bg-white border border-[#D1D5DB] rounded-lg focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6] disabled:text-[#9CA3AF] transition-colors"
+                        >
+                          {speakers.length === 0 ? (
+                            <option value="">
+                              {connectionState === 'connecting'
+                                ? '話者を取得中...'
+                                : '話者が見つかりません'}
+                            </option>
+                          ) : (
+                            <>
+                              {slot.slotNumber > 1 && (
+                                <option value="">使用しない（スキップ）</option>
+                              )}
+                              {speakers.map((speaker) => (
+                                <option
+                                  key={speaker.speaker_uuid}
+                                  value={speaker.speaker_uuid}
+                                >
+                                  {speaker.name}（{speaker.styles.length}スタイル）
+                                </option>
+                              ))}
+                            </>
+                          )}
+                        </select>
+                      </div>
+
+                      {/* Style Select */}
+                      <div className="space-y-1">
+                        <label
+                          htmlFor={`style-select-${slot.slotNumber}`}
+                          className="block text-[11px] font-medium text-[#6B7280]"
+                        >
+                          スタイル (Style)
+                        </label>
+                        <select
+                          id={`style-select-${slot.slotNumber}`}
+                          value={
+                            !isSkipped && slot.styleId !== null
+                              ? String(slot.styleId)
+                              : ''
+                          }
+                          onChange={(e) =>
+                            onSlotStyleChange(
+                              slot.slotNumber,
+                              Number(e.target.value)
+                            )
+                          }
+                          disabled={
+                            isSkipped || slotStyles.length === 0 || isGenerating
+                          }
+                          className="w-full h-10 px-3 text-sm text-[#111827] bg-white border border-[#D1D5DB] rounded-lg focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6] disabled:text-[#9CA3AF] transition-colors"
+                        >
+                          {isSkipped ? (
+                            <option value="">—</option>
+                          ) : slotStyles.length === 0 ? (
+                            <option value="">スタイルを選択</option>
+                          ) : (
+                            slotStyles.map((style) => (
+                              <option key={style.id} value={String(style.id)}>
+                                {style.name}（ID: {style.id}）
+                              </option>
+                            ))
+                          )}
+                        </select>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Step 2: Multi-line Text Input */}
@@ -776,7 +825,7 @@ export function SynthesisWorkspace({
                 </span>
               </div>
               {(voiceParams.prePhonemeLength !== 0.1 ||
-                voiceParams.postPhonemeLength !== 0.1) && (
+                voiceParams.postPhonemeLength !== 1.0) && (
                 <button
                   type="button"
                   disabled={isGenerating}
@@ -784,13 +833,13 @@ export function SynthesisWorkspace({
                     onVoiceParamsChange({
                       ...voiceParams,
                       prePhonemeLength: 0.1,
-                      postPhonemeLength: 0.1,
+                      postPhonemeLength: 1.0,
                     })
                   }
                   className="inline-flex items-center gap-1 text-xs text-[#4B5563] hover:text-[#111827] disabled:opacity-40 transition-colors whitespace-nowrap"
                 >
                   <RotateCcw className="w-3 h-3" aria-hidden="true" />
-                  <span>既定（0.10秒）に戻す</span>
+                  <span>既定値に戻す</span>
                 </button>
               )}
             </div>
