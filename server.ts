@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import multer from 'multer';
 import { spawn } from 'node:child_process';
 import dns from 'node:dns/promises';
@@ -72,90 +72,207 @@ function detectAudioMimeType(buffer: Buffer, contentTypeHeader: string): 'audio/
   return null;
 }
 
-function buildTranscriptionPrompt(format: TranscribeFormat, diarize: boolean): string {
-  if (format === 'srt') {
-    const srtLines: string[] = [
-      '以下の音声を正確に文字起こしし、SubRip（SRT）字幕形式のみで出力してください。',
-      '音声で話されている元の言語のまま忠実に書き起こし、前置き・解説・コードブロック記法（```）は一切含めず、SRT本文のみを出力してください。',
-      '各字幕ブロックは以下の厳密なフォーマットに従い、ブロック間は空行1行で区切ってください:',
-      '1',
-      '00:00:00,000 --> 00:00:03,500',
-      '字幕テキスト',
-      'タイムコードは必ず HH:MM:SS,mmm --> HH:MM:SS,mmm 形式（ミリ秒区切りはカンマ）にし、実際の発話開始・終了時刻に合わせて重複しないようにしてください。',
-      '1つの字幕は読みやすい長さ（1〜2行程度）で区切ってください。',
-    ];
-    if (diarize) {
-      srtLines.push(
-        '複数の話者が識別できる場合は、字幕テキストの冒頭に「話者A: 」「話者B: 」のように話者ラベルを付けてください。'
-      );
-    }
-    return srtLines.join('\n');
-  }
+interface TimedSegment {
+  startSeconds: number;
+  endSeconds: number;
+  speaker?: string;
+  text: string;
+}
 
-  const baseLines: string[] = [
-    '以下の音声を正確に文字起こししてください。',
-    '音声で話されている元の言語のまま忠実に書き起こし、前置き・要約・解説・マークダウン装飾は一切付けず、文字起こし本文のみを出力してください。',
+function buildTimedTranscriptionPrompt(
+  format: TranscribeFormat,
+  diarize: boolean,
+  audioDurationSec: number | null
+): string {
+  const lines: string[] = [
+    'Transcribe the provided audio accurately into timed segments in its original spoken language.',
+    'Each segment must have accurate startSeconds and endSeconds (in seconds, e.g. 0.0, 1.85) matching when the words are actually spoken in the audio.',
+    'Do not translate, summarize, or invent words that are not spoken.',
   ];
 
-  if (format === 'lines') {
-    baseLines.push(
-      '自然な句読点を補い、1文または1発話ごとに改行して出力してください。空行は入れないでください。'
+  if (audioDurationSec !== null) {
+    lines.push(
+      `The total audio duration is ${audioDurationSec.toFixed(2)} seconds. Keep all startSeconds and endSeconds within 0 to ${audioDurationSec.toFixed(2)} seconds.`
     );
-  } else if (format === 'timestamps') {
-    baseLines.push(
-      '各発話の先頭に [MM:SS] 形式でタイムスタンプを付け、1発話ごとに改行して出力してください（例: [00:00] こんにちは。）。'
+  }
+
+  if (format === 'srt') {
+    lines.push(
+      'Split the transcript into concise, natural subtitle cues (roughly 1 sentence or short clause per segment) suitable for SRT subtitles.'
+    );
+  } else if (format === 'lines' || format === 'timestamps') {
+    lines.push(
+      'Split the transcript cleanly at each sentence or natural utterance boundary, adding natural punctuation.'
     );
   } else {
-    baseLines.push('自然な句読点と適度な段落分けを補って出力してください。');
+    lines.push('Group into natural spoken utterances with natural punctuation.');
   }
 
   if (diarize) {
-    baseLines.push(
-      '複数の話者が識別できる場合は、各発話の冒頭に「話者A: 」「話者B: 」のように話者ラベルを付けてください。'
+    lines.push(
+      'Identify distinct speakers and populate the "speaker" field consistently (e.g., "話者A", "話者B").'
     );
+  } else {
+    lines.push('Leave the "speaker" field empty.');
   }
 
-  return baseLines.join('\n');
+  return lines.join('\n');
 }
 
-function normalizeSrtTimecode(raw: string): string {
-  const cleaned = raw.trim().replace('.', ',');
-  const fullMatch = cleaned.match(/^(\d{1,2}):(\d{2}):(\d{2})(?:,(\d{1,3}))?$/);
-  if (fullMatch) {
-    const hh = fullMatch[1].padStart(2, '0');
-    const mm = fullMatch[2];
-    const ss = fullMatch[3];
-    const ms = (fullMatch[4] ?? '000').padEnd(3, '0').slice(0, 3);
-    return `${hh}:${mm}:${ss},${ms}`;
-  }
-  const shortMatch = cleaned.match(/^(\d{1,2}):(\d{2})(?:,(\d{1,3}))?$/);
-  if (shortMatch) {
-    const mm = shortMatch[1].padStart(2, '0');
-    const ss = shortMatch[2];
-    const ms = (shortMatch[3] ?? '000').padEnd(3, '0').slice(0, 3);
-    return `00:${mm}:${ss},${ms}`;
-  }
-  return cleaned;
+function formatSecondsToSrt(totalSeconds: number): string {
+  const clampedMs = Math.max(0, Math.round(totalSeconds * 1000));
+  const hours = Math.floor(clampedMs / 3600000);
+  const minutes = Math.floor((clampedMs % 3600000) / 60000);
+  const seconds = Math.floor((clampedMs % 60000) / 1000);
+  const ms = clampedMs % 1000;
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
 }
 
-function normalizeSrtOutput(rawText: string): string {
-  let text = rawText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
-  // Strip accidental markdown code fences
-  const fenceMatch = text.match(/^```(?:srt|subrip|text)?\s*\n([\s\S]*?)\n```$/i);
-  if (fenceMatch) {
-    text = fenceMatch[1].trim();
+function formatSecondsToMmSs(totalSeconds: number): string {
+  const clampedSec = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(clampedSec / 3600);
+  const minutes = Math.floor((clampedSec % 3600) / 60);
+  const seconds = clampedSec % 60;
+  if (hours > 0) {
+    return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
   }
-  // Normalize timecode lines (ensure HH:MM:SS,mmm --> HH:MM:SS,mmm)
-  const normalizedLines = text.split('\n').map((line) => {
-    const tcMatch = line.match(
-      /^\s*(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\s*$/
-    );
-    if (tcMatch) {
-      return `${normalizeSrtTimecode(tcMatch[1])} --> ${normalizeSrtTimecode(tcMatch[2])}`;
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+function sanitizeTimedSegments(
+  rawSegments: unknown,
+  audioDurationSec: number | null
+): TimedSegment[] {
+  if (!Array.isArray(rawSegments)) return [];
+
+  const cleaned: TimedSegment[] = [];
+  for (const item of rawSegments) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const text = typeof rec.text === 'string' ? rec.text.trim() : '';
+    if (!text) continue;
+
+    const rawStart = Number(rec.startSeconds);
+    const rawEnd = Number(rec.endSeconds);
+    const speaker =
+      typeof rec.speaker === 'string' && rec.speaker.trim()
+        ? rec.speaker.trim()
+        : undefined;
+
+    cleaned.push({
+      startSeconds: Number.isFinite(rawStart) && rawStart >= 0 ? rawStart : 0,
+      endSeconds: Number.isFinite(rawEnd) && rawEnd >= 0 ? rawEnd : 0,
+      speaker,
+      text,
+    });
+  }
+
+  if (cleaned.length === 0) return [];
+
+  // Fallback if model returned all-zero timestamps: distribute proportionally by character length
+  const hasAnyTiming = cleaned.some((seg) => seg.endSeconds > 0 || seg.startSeconds > 0);
+  if (!hasAnyTiming) {
+    const totalDur = audioDurationSec ?? cleaned.length * 2.5;
+    const totalChars = cleaned.reduce((sum, s) => sum + Math.max(1, s.text.length), 0);
+    let cursor = 0;
+    return cleaned.map((seg, idx) => {
+      const share = (Math.max(1, seg.text.length) / totalChars) * totalDur;
+      const start = cursor;
+      const end = idx === cleaned.length - 1 ? totalDur : Math.min(totalDur, cursor + share);
+      cursor = end;
+      return { ...seg, startSeconds: start, endSeconds: Math.max(start + 0.1, end) };
+    });
+  }
+
+  // Sort by startSeconds and enforce monotonic, non-overlapping bounds
+  cleaned.sort((a, b) => a.startSeconds - b.startSeconds);
+
+  const normalized: TimedSegment[] = [];
+  let prevEnd = 0;
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const seg = cleaned[i];
+    let start = Math.max(prevEnd, seg.startSeconds);
+    if (audioDurationSec !== null && start > audioDurationSec) {
+      start = Math.max(0, audioDurationSec - 0.1);
     }
-    return line;
-  });
-  return normalizedLines.join('\n').trim();
+
+    let end = seg.endSeconds;
+    const nextStart = i + 1 < cleaned.length ? cleaned[i + 1].startSeconds : null;
+    if (end <= start) {
+      if (nextStart !== null && nextStart > start) {
+        end = nextStart;
+      } else if (audioDurationSec !== null && audioDurationSec > start) {
+        end = audioDurationSec;
+      } else {
+        end = start + 1.5;
+      }
+    }
+
+    if (audioDurationSec !== null && end > audioDurationSec) {
+      end = Math.max(start + 0.1, audioDurationSec);
+    }
+
+    normalized.push({
+      startSeconds: start,
+      endSeconds: end,
+      speaker: seg.speaker,
+      text: seg.text,
+    });
+    prevEnd = end;
+  }
+
+  return normalized;
+}
+
+function formatTimedSegments(
+  segments: TimedSegment[],
+  format: TranscribeFormat,
+  diarize: boolean
+): string {
+  if (segments.length === 0) return '';
+
+  const withSpeaker = (seg: TimedSegment) =>
+    diarize && seg.speaker ? `${seg.speaker}: ${seg.text}` : seg.text;
+
+  if (format === 'srt') {
+    return segments
+      .map((seg, index) => {
+        const startTc = formatSecondsToSrt(seg.startSeconds);
+        const endTc = formatSecondsToSrt(seg.endSeconds);
+        return `${index + 1}\n${startTc} --> ${endTc}\n${withSpeaker(seg)}`;
+      })
+      .join('\n\n');
+  }
+
+  if (format === 'timestamps') {
+    return segments
+      .map((seg) => `[${formatSecondsToMmSs(seg.startSeconds)}] ${withSpeaker(seg)}`)
+      .join('\n');
+  }
+
+  if (format === 'lines') {
+    return segments.map((seg) => withSpeaker(seg)).join('\n');
+  }
+
+  // plain + diarize
+  return segments.map((seg) => withSpeaker(seg)).join('\n');
+}
+
+async function probeAudioDurationFromBuffer(
+  buffer: Buffer,
+  mimeType: 'audio/wav' | 'audio/mp3'
+): Promise<number | null> {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'voicevox-probe-'));
+  try {
+    const filename = mimeType === 'audio/wav' ? 'input.wav' : 'input.mp3';
+    await fs.writeFile(path.join(workDir, filename), buffer);
+    return await probeAudioDuration(workDir, filename);
+  } catch {
+    return null;
+  } finally {
+    await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 function classifyGeminiError(err: unknown): { status: number; message: string } {
@@ -640,8 +757,11 @@ async function startServer() {
           : 'plain';
       const diarize = String(req.query.diarize ?? 'false') === 'true';
 
-      const prompt = buildTranscriptionPrompt(format, diarize);
+      const needsStructuredSegments = format !== 'plain' || diarize;
       const base64Audio = req.body.toString('base64');
+      const audioDurationSec = needsStructuredSegments
+        ? await probeAudioDurationFromBuffer(req.body, detectedMime)
+        : null;
 
       let lastErr: unknown = null;
       const maxAttempts = 2;
@@ -649,23 +769,111 @@ async function startServer() {
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
           const ai = getGeminiClient();
-          const response = await ai.models.generateContent({
-            model: 'gemini-3.5-transcribe',
-            contents: {
-              parts: [
-                {
-                  inlineData: {
-                    mimeType: detectedMime,
-                    data: base64Audio,
-                  },
-                },
-                { text: prompt },
-              ],
-            },
-          });
+          let text = '';
 
-          const rawText = (response.text ?? '').trim();
-          const text = format === 'srt' ? normalizeSrtOutput(rawText) : rawText;
+          if (!needsStructuredSegments) {
+            const response = await ai.models.generateContent({
+              model: 'gemini-3.5-transcribe',
+              contents: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: detectedMime,
+                      data: base64Audio,
+                    },
+                  },
+                  { text: 'Transcribe this audio accurately in its original spoken language.' },
+                ],
+              },
+            });
+            text = (response.text ?? '').trim();
+          } else {
+            const timedPrompt = buildTimedTranscriptionPrompt(
+              format,
+              diarize,
+              audioDurationSec
+            );
+            const candidateModels: {
+              model: 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
+              thinkingLevel: ThinkingLevel;
+            }[] = [
+              { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+              { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+            ];
+
+            let structuredResponseText: string | null = null;
+            let modelErr: unknown = null;
+
+            for (const candidate of candidateModels) {
+              try {
+                const response = await ai.models.generateContent({
+                  model: candidate.model,
+                  contents: {
+                    parts: [
+                      {
+                        inlineData: {
+                          mimeType: detectedMime,
+                          data: base64Audio,
+                        },
+                      },
+                      { text: timedPrompt },
+                    ],
+                  },
+                  config: {
+                    thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
+                    responseMimeType: 'application/json',
+                    responseSchema: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          startSeconds: {
+                            type: Type.NUMBER,
+                            description: 'Start timestamp in seconds (e.g. 0.0)',
+                          },
+                          endSeconds: {
+                            type: Type.NUMBER,
+                            description: 'End timestamp in seconds (e.g. 2.5)',
+                          },
+                          speaker: {
+                            type: Type.STRING,
+                            description: 'Speaker label when diarization is requested',
+                          },
+                          text: {
+                            type: Type.STRING,
+                            description: 'Spoken text for this segment',
+                          },
+                        },
+                        required: ['startSeconds', 'endSeconds', 'text'],
+                      },
+                    },
+                  },
+                });
+                structuredResponseText = (response.text ?? '[]').trim();
+                break;
+              } catch (err) {
+                modelErr = err;
+                const upperErr = err instanceof Error ? err.message.toUpperCase() : '';
+                const isDemandSpike =
+                  upperErr.includes('503') ||
+                  upperErr.includes('UNAVAILABLE') ||
+                  upperErr.includes('OVERLOADED') ||
+                  upperErr.includes('HIGH DEMAND');
+                if (!isDemandSpike) {
+                  throw err;
+                }
+              }
+            }
+
+            if (structuredResponseText === null) {
+              throw modelErr ?? new Error('文字起こしモデルが一時的に混雑しています。');
+            }
+
+            const parsed: unknown = JSON.parse(structuredResponseText);
+            const segments = sanitizeTimedSegments(parsed, audioDurationSec);
+            text = formatTimedSegments(segments, format, diarize);
+          }
+
           res.json({
             text,
             mimeType: detectedMime,
