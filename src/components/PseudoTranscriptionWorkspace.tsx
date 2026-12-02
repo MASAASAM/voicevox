@@ -97,7 +97,7 @@ export function PseudoTranscriptionWorkspace({
 }: PseudoTranscriptionWorkspaceProps) {
   const [sourceText, setSourceText] = useState('');
   const [hoursInput, setHoursInput] = useState('0');
-  const [minutesInput, setMinutesInput] = useState('10');
+  const [minutesInput, setMinutesInput] = useState('0');
   const [secondsInput, setSecondsInput] = useState('0');
   const [filenameBase, setFilenameBase] = useState('pseudo_subtitles');
 

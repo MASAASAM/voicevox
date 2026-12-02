@@ -124,7 +124,7 @@ export function VideoCreatorWorkspace({
   const [fontSize, setFontSize] = useState<number>(24);
   const [alignment, setAlignment] = useState<SubtitleAlignment>('bottom');
   const [marginV, setMarginV] = useState<number>(28);
-  const [maxCharsInput, setMaxCharsInput] = useState<string>('');
+  const [maxCharsInput, setMaxCharsInput] = useState<string>('25');
   const [fontName, setFontName] = useState<SubtitleFontOption>('auto');
   const [outline, setOutline] = useState<number>(2);
 
@@ -416,7 +416,7 @@ export function VideoCreatorWorkspace({
     setAlignment('bottom');
     setFontSize(24);
     setMarginV(28);
-    setMaxCharsInput('');
+    setMaxCharsInput('25');
     setFontName('auto');
     setOutline(2);
     setVideoCodec('libx264');
