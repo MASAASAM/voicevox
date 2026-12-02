@@ -8,7 +8,7 @@ import type {
   Speaker,
 } from '../types/voicevox';
 
-export const DEFAULT_VOICEVOX_URL = 'https://nato-affordable-set-foster.trycloudflare.com';
+export const DEFAULT_VOICEVOX_URL = 'http://127.0.0.1:50021';
 
 const HTTP_METHODS = ['get', 'post', 'put', 'delete', 'patch'] as const;
 
