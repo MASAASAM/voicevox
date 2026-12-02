@@ -317,10 +317,15 @@ export function applySpeakerPriority(
   priorityRules: PrioritySpeakerRule[]
 ): {
   orderedSpeakers: Speaker[];
+  prioritySpeakers: Speaker[];
   preferredStyleByUuid: Map<string, number>;
 } {
   if (priorityRules.length === 0) {
-    return { orderedSpeakers: speakers, preferredStyleByUuid: new Map() };
+    return {
+      orderedSpeakers: speakers,
+      prioritySpeakers: [],
+      preferredStyleByUuid: new Map(),
+    };
   }
 
   const remaining = [...speakers];
@@ -355,8 +360,40 @@ export function applySpeakerPriority(
 
   return {
     orderedSpeakers: [...prioritized, ...remaining],
+    prioritySpeakers: prioritized,
     preferredStyleByUuid,
   };
+}
+
+/**
+ * Picks up to `count` unique speakers randomly from `prioritySpeakers` first,
+ * falling back to `allSpeakers` if fewer unique priority speakers are available.
+ */
+export function pickRandomSpeakersWithoutDuplicates(
+  prioritySpeakers: Speaker[],
+  allSpeakers: Speaker[],
+  count: number,
+  excludeUuids: Set<string> = new Set()
+): Speaker[] {
+  const picked: Speaker[] = [];
+  const used = new Set(excludeUuids);
+
+  const drawRandomUnique = (source: Speaker[]) => {
+    const pool = source.filter((s) => !used.has(s.speaker_uuid));
+    while (picked.length < count && pool.length > 0) {
+      const randomIndex = Math.floor(Math.random() * pool.length);
+      const [chosen] = pool.splice(randomIndex, 1);
+      used.add(chosen.speaker_uuid);
+      picked.push(chosen);
+    }
+  };
+
+  drawRandomUnique(prioritySpeakers);
+  if (picked.length < count) {
+    drawRandomUnique(allSpeakers);
+  }
+
+  return picked;
 }
 
 export async function createAudioQuery(

@@ -21,6 +21,7 @@ import {
   FileUp,
   Volume2,
   Layers,
+  Shuffle,
 } from 'lucide-react';
 import type {
   AudioFormat,
@@ -48,6 +49,7 @@ interface SynthesisWorkspaceProps {
   speakerSlots: SpeakerSlot[];
   onSlotSpeakerChange: (slotNumber: 1 | 2 | 3, uuid: string) => void;
   onSlotStyleChange: (slotNumber: 1 | 2 | 3, styleId: number) => void;
+  onRandomizeSpeakers: () => void;
   textInput: string;
   onTextChange: (value: string) => void;
   filenameSeparator: FilenameSeparator;
@@ -101,6 +103,7 @@ export function SynthesisWorkspace({
   speakerSlots,
   onSlotSpeakerChange,
   onSlotStyleChange,
+  onRandomizeSpeakers,
   textInput,
   onTextChange,
   filenameSeparator,
@@ -566,15 +569,29 @@ export function SynthesisWorkspace({
               id="speaker-accordion-panel"
               className="px-6 pb-6 pt-4 border-t border-[#F3F4F6] space-y-4"
             >
-              {activeResolvedSlots.length > 0 && (
-                <div className="text-xs text-[#6B7280] tabular-nums">
-                  使用順:{' '}
-                  {activeResolvedSlots
-                    .map((s) => `話者${s.slotNumber}`)
-                    .join(' → ')}
-                  {activeResolvedSlots.length > 1 ? ' → 繰り返し' : ''}
-                </div>
-              )}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                {activeResolvedSlots.length > 0 ? (
+                  <div className="text-xs text-[#6B7280] tabular-nums">
+                    使用順:{' '}
+                    {activeResolvedSlots
+                      .map((s) => `話者${s.slotNumber}`)
+                      .join(' → ')}
+                    {activeResolvedSlots.length > 1 ? ' → 繰り返し' : ''}
+                  </div>
+                ) : (
+                  <div />
+                )}
+
+                <button
+                  type="button"
+                  onClick={onRandomizeSpeakers}
+                  disabled={speakers.length === 0 || isGenerating}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#374151] bg-white border border-[#D1D5DB] rounded-lg hover:bg-[#F9FAFB] disabled:opacity-45 transition-colors whitespace-nowrap"
+                >
+                  <Shuffle className="w-3.5 h-3.5 text-[#0F8A5F]" aria-hidden="true" />
+                  <span>優先話者からランダム選択</span>
+                </button>
+              </div>
 
               <div className="divide-y divide-[#F3F4F6]">
                 {speakerSlots.map((slot) => {

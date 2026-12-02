@@ -24,6 +24,7 @@ import {
   fetchSpeakers,
   mergeWavBlobs,
   normalizeBaseUrl,
+  pickRandomSpeakersWithoutDuplicates,
   sanitizeFilenameSegment,
   synthesizeAudio,
   triggerBrowserDownload,
@@ -31,6 +32,7 @@ import {
 import { Sidebar } from './components/Sidebar';
 import { SynthesisWorkspace } from './components/SynthesisWorkspace';
 import { TranscriptionWorkspace } from './components/TranscriptionWorkspace';
+import { PseudoTranscriptionWorkspace } from './components/PseudoTranscriptionWorkspace';
 import {
   VideoCreatorWorkspace,
   type ImportedVideoFiles,
@@ -62,6 +64,7 @@ const INITIAL_SPEAKER_SLOTS: SpeakerSlot[] = [
 const TAB_LABELS: Record<ActiveTab, string> = {
   synthesis: '音声作成',
   transcribe: '文字起こし',
+  pseudoTranscribe: '議事文字起こし',
   video: '動画作成',
   speakers: '話者・スタイル一覧',
   apis: '利用可能なAPI一覧',
@@ -120,6 +123,8 @@ export default function App() {
   const testAbortRef = useRef<AbortController | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const createdUrlsRef = useRef<Set<string>>(new Set());
+  const prioritySpeakersRef = useRef<Speaker[]>([]);
+  const preferredStyleByUuidRef = useRef<Map<string, number>>(new Map());
 
   const totalStyles = useMemo(
     () => speakers.reduce((sum, sp) => sum + sp.styles.length, 0),
@@ -153,19 +158,48 @@ export default function App() {
         ),
         fetchPrioritySpeakers(controller.signal),
       ]);
-      const { orderedSpeakers: speakerList, preferredStyleByUuid } =
-        applySpeakerPriority(rawSpeakerList, priorityRules);
+      const {
+        orderedSpeakers: speakerList,
+        prioritySpeakers,
+        preferredStyleByUuid,
+      } = applySpeakerPriority(rawSpeakerList, priorityRules);
       setSpeakers(speakerList);
+      prioritySpeakersRef.current = prioritySpeakers;
+      preferredStyleByUuidRef.current = preferredStyleByUuid;
 
-      // Initialize all 3 speaker slots (preserve valid existing selections on reconnect)
-      setSpeakerSlots((prevSlots) =>
-        prevSlots.map((slot, index) => {
-          if (speakerList.length === 0) {
-            return { ...slot, speakerUuid: '', styleId: null };
-          }
-          const existingSpeaker = speakerList.find(
+      // Initialize all 3 speaker slots randomly without duplicates from priority speakers
+      // (preserve valid existing selections on reconnect)
+      setSpeakerSlots((prevSlots) => {
+        if (speakerList.length === 0) {
+          return prevSlots.map((slot) => ({
+            ...slot,
+            speakerUuid: '',
+            styleId: null,
+          }));
+        }
+
+        const preservedUuids = new Set<string>();
+        const existingBySlot = prevSlots.map((slot) => {
+          const found = speakerList.find(
             (s) => s.speaker_uuid === slot.speakerUuid
           );
+          if (found) {
+            preservedUuids.add(found.speaker_uuid);
+          }
+          return found ?? null;
+        });
+
+        const unassignedCount = existingBySlot.filter((s) => s === null).length;
+        const randomPicks = pickRandomSpeakersWithoutDuplicates(
+          prioritySpeakers,
+          speakerList,
+          unassignedCount,
+          preservedUuids
+        );
+        let pickCursor = 0;
+
+        return prevSlots.map((slot, index) => {
+          const existingSpeaker = existingBySlot[index];
           if (existingSpeaker) {
             const styleValid = existingSpeaker.styles.some(
               (st) => st.id === slot.styleId
@@ -180,17 +214,18 @@ export default function App() {
                   null),
             };
           }
-          const defaultSpeaker = speakerList[index] ?? speakerList[0];
+
+          const pickedSpeaker = randomPicks[pickCursor++] ?? speakerList[0];
           return {
             ...slot,
-            speakerUuid: defaultSpeaker.speaker_uuid,
+            speakerUuid: pickedSpeaker.speaker_uuid,
             styleId:
-              preferredStyleByUuid.get(defaultSpeaker.speaker_uuid) ??
-              defaultSpeaker.styles[0]?.id ??
+              preferredStyleByUuid.get(pickedSpeaker.speaker_uuid) ??
+              pickedSpeaker.styles[0]?.id ??
               null,
           };
-        })
-      );
+        });
+      });
 
       setConnectionState('connected');
     } catch (err) {
@@ -246,6 +281,32 @@ export default function App() {
     },
     []
   );
+
+  const handleRandomizeSpeakers = useCallback(() => {
+    if (speakers.length === 0) return;
+    const picks = pickRandomSpeakersWithoutDuplicates(
+      prioritySpeakersRef.current,
+      speakers,
+      3
+    );
+    const preferredMap = preferredStyleByUuidRef.current;
+    setSpeakerSlots((prev) =>
+      prev.map((slot, index) => {
+        const picked = picks[index];
+        if (!picked) {
+          return { ...slot, speakerUuid: '', styleId: null };
+        }
+        return {
+          ...slot,
+          speakerUuid: picked.speaker_uuid,
+          styleId:
+            preferredMap.get(picked.speaker_uuid) ??
+            picked.styles[0]?.id ??
+            null,
+        };
+      })
+    );
+  }, [speakers]);
 
   const handleSelectSpeakerStyleForSlot = useCallback(
     (slotNumber: 1 | 2 | 3, uuid: string, styleId: number) => {
@@ -952,6 +1013,7 @@ export default function App() {
               speakerSlots={speakerSlots}
               onSlotSpeakerChange={handleSlotSpeakerChange}
               onSlotStyleChange={handleSlotStyleChange}
+              onRandomizeSpeakers={handleRandomizeSpeakers}
               textInput={textInput}
               onTextChange={setTextInput}
               filenameSeparator={filenameSeparator}
@@ -988,6 +1050,19 @@ export default function App() {
                 setTextInput(text);
                 setActiveTab('synthesis');
               }}
+              onSendToVideo={({ audioFile, srtFile }) => {
+                setImportedVideoFiles({
+                  id: Date.now(),
+                  audioFile,
+                  srtFile,
+                });
+                setActiveTab('video');
+              }}
+            />
+          </div>
+
+          <div className={activeTab === 'pseudoTranscribe' ? '' : 'hidden'}>
+            <PseudoTranscriptionWorkspace
               onSendToVideo={({ audioFile, srtFile }) => {
                 setImportedVideoFiles({
                   id: Date.now(),
