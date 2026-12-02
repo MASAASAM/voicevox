@@ -685,8 +685,10 @@ function runProcess(
   args: string[],
   options: {
     cwd: string;
-    timeoutMs: number;
-    inactivityTimeoutMs?: number;
+    /** Maximum total runtime in ms. Omit or pass 0 for no timeout limit. */
+    timeoutMs?: number | null;
+    /** Maximum silence duration in ms. Omit or pass 0 for no idle timeout. */
+    inactivityTimeoutMs?: number | null;
     signal?: AbortSignal;
     env?: NodeJS.ProcessEnv;
     onStdout?: (chunk: string) => void;
@@ -706,10 +708,14 @@ function runProcess(
     let stderr = '';
     let settled = false;
     const shouldCaptureStdout = options.captureStdout !== false;
+    let overallTimer: ReturnType<typeof setTimeout> | null = null;
     let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
 
     const clearTimers = () => {
-      clearTimeout(overallTimer);
+      if (overallTimer) {
+        clearTimeout(overallTimer);
+        overallTimer = null;
+      }
       if (inactivityTimer) {
         clearTimeout(inactivityTimer);
         inactivityTimer = null;
@@ -732,14 +738,23 @@ function runProcess(
       );
     };
 
-    const overallTimer = setTimeout(() => {
-      failWithTimeout(
-        `${command} の処理が最大実行時間（${formatTimeoutDuration(options.timeoutMs)}）を超過してタイムアウトしました。`
-      );
-    }, options.timeoutMs);
+    if (typeof options.timeoutMs === 'number' && options.timeoutMs > 0) {
+      const limitMs = options.timeoutMs;
+      overallTimer = setTimeout(() => {
+        failWithTimeout(
+          `${command} の処理が最大実行時間（${formatTimeoutDuration(limitMs)}）を超過してタイムアウトしました。`
+        );
+      }, limitMs);
+    }
 
     const resetInactivityTimer = () => {
-      if (!options.inactivityTimeoutMs || settled) return;
+      if (
+        typeof options.inactivityTimeoutMs !== 'number' ||
+        options.inactivityTimeoutMs <= 0 ||
+        settled
+      ) {
+        return;
+      }
       if (inactivityTimer) {
         clearTimeout(inactivityTimer);
       }
@@ -824,7 +839,8 @@ function runProcess(
 
 const JOB_ID_PATTERN = /^[a-f0-9]{48}$/;
 const MAX_ACTIVE_JOBS = 6;
-const JOB_TTL_MS = 5 * 60 * 1000;
+// Keep completed/failed jobs for 30 minutes so clients waking from sleep can recover results on SSE reconnect.
+const JOB_TTL_MS = 30 * 60 * 1000;
 
 function generateJobId(): string {
   return crypto.randomBytes(24).toString('hex');
@@ -1653,8 +1669,8 @@ async function startServer() {
           return;
         }
 
-        req.setTimeout(3600000);
-        res.setTimeout(3600000);
+        req.setTimeout(0);
+        res.setTimeout(0);
 
         const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'voicevox-whisper-'));
         const abortController = new AbortController();
@@ -1695,8 +1711,7 @@ async function startServer() {
 
           await runProcess(runner.command, whisperArgs, {
             cwd: workDir,
-            timeoutMs: 60 * 60 * 1000,
-            inactivityTimeoutMs: 10 * 60 * 1000,
+            timeoutMs: 0,
             signal: abortController.signal,
             captureStdout: false,
             env: {
@@ -2007,14 +2022,14 @@ async function startServer() {
         return;
       }
 
-      const rawResolution = String(req.body?.resolution ?? '1280x720');
+      const rawResolution = String(req.body?.resolution ?? '1920x1080');
       const resolution: VideoResolutionPreset =
         rawResolution === 'source' ||
         rawResolution === '1280x720' ||
         rawResolution === '1920x1080' ||
         rawResolution === '1080x1920'
           ? rawResolution
-          : '1280x720';
+          : '1920x1080';
 
       const parsedFontSize = Number.parseInt(String(req.body?.fontSize ?? '24'), 10);
       const fontSize =
@@ -2101,8 +2116,8 @@ async function startServer() {
 
       const faststart = String(req.body?.faststart ?? 'true') !== 'false';
 
-      req.setTimeout(600000);
-      res.setTimeout(600000);
+      req.setTimeout(0);
+      res.setTimeout(0);
 
       const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'voicevox-video-'));
       const abortController = new AbortController();
@@ -2250,8 +2265,7 @@ async function startServer() {
 
         await runProcess(ffmpegBin, ffmpegArgs, {
           cwd: workDir,
-          timeoutMs: 30 * 60 * 1000,
-          inactivityTimeoutMs: 5 * 60 * 1000,
+          timeoutMs: 0,
           signal: abortController.signal,
         });
 
@@ -2464,8 +2478,7 @@ async function startServer() {
 
             await runProcess(whisperRunner.command, whisperArgs, {
               cwd: workDir,
-              timeoutMs: 60 * 60 * 1000,
-              inactivityTimeoutMs: 10 * 60 * 1000,
+              timeoutMs: 0,
               signal: abortController.signal,
               captureStdout: false,
               env: {
@@ -3003,14 +3016,14 @@ async function startServer() {
         return;
       }
 
-      const rawResolution = String(req.body?.resolution ?? '1280x720');
+      const rawResolution = String(req.body?.resolution ?? '1920x1080');
       const resolution: VideoResolutionPreset =
         rawResolution === 'source' ||
         rawResolution === '1280x720' ||
         rawResolution === '1920x1080' ||
         rawResolution === '1080x1920'
           ? rawResolution
-          : '1280x720';
+          : '1920x1080';
 
       const parsedFontSize = Number.parseInt(String(req.body?.fontSize ?? '24'), 10);
       const fontSize =
@@ -3297,8 +3310,7 @@ async function startServer() {
 
           await runProcess(ffmpegBin, execArgs, {
             cwd: workDir,
-            timeoutMs: 30 * 60 * 1000,
-            inactivityTimeoutMs: 5 * 60 * 1000,
+            timeoutMs: 0,
             signal: abortController.signal,
             captureStdout: false,
             onStdout: (chunk) => {
@@ -3556,9 +3568,11 @@ export class ErrorOverlay extends HTMLElement {}
   }
 
   const port = Number(process.env.PORT) || 3000;
-  app.listen(port, '0.0.0.0', () => {
+  const httpServer = app.listen(port, '0.0.0.0', () => {
     console.log(`VOICEVOX Studio server listening on http://0.0.0.0:${port}`);
   });
+  httpServer.requestTimeout = 0;
+  httpServer.timeout = 0;
 }
 
 void startServer();

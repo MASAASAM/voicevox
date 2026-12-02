@@ -898,7 +898,7 @@ export function SynthesisWorkspace({
                         : 'text-[#6B7280] hover:text-[#111827]'
                     }`}
                   >
-                    連結（標準）
+                    連結
                   </button>
                   <button
                     type="button"

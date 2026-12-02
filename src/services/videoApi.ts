@@ -1,3 +1,5 @@
+import { consumeReconnectingSse } from './sseStream';
+
 export type VideoResolutionPreset =
   | 'source'
   | '1280x720'
@@ -373,69 +375,53 @@ export async function createVideoWithFfmpeg(
   }
   signal?.addEventListener('abort', cancelServerJob, { once: true });
 
-  try {
-    const sseRes = await fetch(`/api/video/jobs/${jobId}/events`, {
-      cache: 'no-store',
-      signal,
-    });
-    if (!sseRes.ok || !sseRes.body) {
-      throw new VideoApiError(
-        `動画作成の進捗取得に失敗しました (HTTP ${sseRes.status})。`,
-        {
-          stage: '進捗ストリーム接続',
-          httpStatus: sseRes.status,
-        }
-      );
-    }
+  let lastStage = 'FFmpeg で動画をエンコード中...';
 
-    const reader = sseRes.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
+  try {
     let completedEvent: VideoJobSseEvent | null = null;
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      const blocks = buffer.split('\n\n');
-      buffer = blocks.pop() ?? '';
-
-      for (const block of blocks) {
-        const dataLines = block
-          .split('\n')
-          .filter((l) => l.startsWith('data:'))
-          .map((l) => l.slice(5).trim());
-        if (dataLines.length === 0) continue;
-
-        let evt: VideoJobSseEvent;
-        try {
-          evt = JSON.parse(dataLines.join('\n')) as VideoJobSseEvent;
-        } catch {
-          continue;
-        }
-
+    await consumeReconnectingSse<VideoJobSseEvent>({
+      url: `/api/video/jobs/${jobId}/events`,
+      signal,
+      onReconnecting: (attempt) => {
+        emitProgress(
+          currentPercent,
+          lastStage,
+          `進捗通信を再接続中...（${attempt}回目）`
+        );
+      },
+      createError: (message, httpStatus) =>
+        new VideoApiError(message, {
+          stage: '進捗ストリーム接続',
+          httpStatus,
+        }),
+      onEvent: (evt) => {
+        lastStage = evt.stage || lastStage;
         if (evt.status === 'running') {
           emitProgress(Math.min(98, evt.percent), evt.stage, evt.detail);
-        } else if (evt.status === 'completed') {
+          return false;
+        }
+        if (evt.status === 'completed') {
           emitProgress(99, 'MP4 ファイルをダウンロード中...');
           completedEvent = evt;
-          break;
-        } else if (evt.status === 'failed') {
+          return true;
+        }
+        if (evt.status === 'failed') {
           throw new VideoApiError(
             evt.error || 'FFmpeg による動画作成に失敗しました。',
             evt.errorDetails ?? { stage: evt.stage }
           );
-        } else if (evt.status === 'cancelled') {
+        }
+        if (evt.status === 'cancelled') {
           throw new DOMException('Aborted', 'AbortError');
         }
-      }
+        return false;
+      },
+    });
 
-      if (completedEvent) break;
-    }
-
-    if (!completedEvent) {
-      throw new VideoApiError('動画作成の完了前にサーバーとの接続が終了しました。', {
+    const resolvedCompleted = completedEvent as VideoJobSseEvent | null;
+    if (!resolvedCompleted) {
+      throw new VideoApiError('動画作成の完了通知を受け取れませんでした。', {
         stage: '進捗ストリーム',
       });
     }
@@ -469,18 +455,18 @@ export async function createVideoWithFfmpeg(
     const durationSec =
       Number.isFinite(parsedDuration) && parsedDuration > 0
         ? parsedDuration
-        : (completedEvent.durationSec ?? null);
+        : (resolvedCompleted.durationSec ?? null);
 
     const maxCharsHeader = resultRes.headers.get('X-Video-Max-Chars');
     const parsedMaxChars = maxCharsHeader ? Number.parseInt(maxCharsHeader, 10) : NaN;
     const appliedMaxChars =
       Number.isFinite(parsedMaxChars) && parsedMaxChars > 0
         ? parsedMaxChars
-        : (completedEvent.appliedMaxChars ?? null);
+        : (resolvedCompleted.appliedMaxChars ?? null);
 
     const executedCommand =
       resultRes.headers.get('X-FFmpeg-Command') ??
-      completedEvent.executedCommand ??
+      resolvedCompleted.executedCommand ??
       null;
 
     return { blob, durationSec, executedCommand, appliedMaxChars };

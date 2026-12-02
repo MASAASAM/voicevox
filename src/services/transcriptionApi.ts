@@ -1,3 +1,4 @@
+import { consumeReconnectingSse } from './sseStream';
 import { convertWavBlobToMp3 } from './voicevoxApi';
 
 export type TranscribeFormat = 'plain' | 'lines' | 'timestamps' | 'srt';
@@ -312,51 +313,30 @@ export async function transcribeAudioFile(
   }
   signal?.addEventListener('abort', cancelServerJob, { once: true });
 
+  let lastStage = 'サーバーで文字起こしを準備中...';
+  const serverStartPct = uploadStartPct + uploadSpanPct;
+  const serverSpanPct = 100 - serverStartPct;
+
   try {
-    const sseRes = await fetch(`/api/transcribe/jobs/${jobId}/events`, {
-      cache: 'no-store',
-      signal,
-    });
-    if (!sseRes.ok || !sseRes.body) {
-      throw new TranscribeApiError(
-        `進捗の取得に失敗しました (HTTP ${sseRes.status})。`,
-        {
-          stage: '進捗ストリーム接続',
-          httpStatus: sseRes.status,
-        }
-      );
-    }
-
-    const reader = sseRes.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    const serverStartPct = uploadStartPct + uploadSpanPct;
-    const serverSpanPct = 100 - serverStartPct;
-
     let finalResult: TranscribeSseEvent['result'] | null = null;
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      const blocks = buffer.split('\n\n');
-      buffer = blocks.pop() ?? '';
-
-      for (const block of blocks) {
-        const dataLines = block
-          .split('\n')
-          .filter((l) => l.startsWith('data:'))
-          .map((l) => l.slice(5).trim());
-        if (dataLines.length === 0) continue;
-
-        let evt: TranscribeSseEvent;
-        try {
-          evt = JSON.parse(dataLines.join('\n')) as TranscribeSseEvent;
-        } catch {
-          continue;
-        }
-
+    await consumeReconnectingSse<TranscribeSseEvent>({
+      url: `/api/transcribe/jobs/${jobId}/events`,
+      signal,
+      onReconnecting: (attempt) => {
+        emitProgress(
+          currentPercent,
+          lastStage,
+          `進捗通信を再接続中...（${attempt}回目）`
+        );
+      },
+      createError: (message, httpStatus) =>
+        new TranscribeApiError(message, {
+          stage: '進捗ストリーム接続',
+          httpStatus,
+        }),
+      onEvent: (evt) => {
+        lastStage = evt.stage || lastStage;
         const mappedPct =
           evt.status === 'completed'
             ? 100
@@ -365,7 +345,7 @@ export async function transcribeAudioFile(
 
         if (evt.status === 'completed' && evt.result) {
           finalResult = evt.result;
-          break;
+          return true;
         }
         if (evt.status === 'failed') {
           throw new TranscribeApiError(
@@ -376,21 +356,21 @@ export async function transcribeAudioFile(
         if (evt.status === 'cancelled') {
           throw new DOMException('Aborted', 'AbortError');
         }
-      }
-
-      if (finalResult) break;
-    }
+        return false;
+      },
+    });
 
     if (!finalResult) {
-      throw new TranscribeApiError('文字起こし処理の完了前に接続が終了しました。', {
+      throw new TranscribeApiError('文字起こし結果の取得に失敗しました。', {
         stage: '進捗ストリーム',
       });
     }
 
+    const resolvedResult: NonNullable<TranscribeSseEvent['result']> = finalResult;
     return {
-      text: typeof finalResult.text === 'string' ? finalResult.text : '',
-      mimeType: finalResult.mimeType ?? contentType,
-      bytes: finalResult.bytes ?? uploadBlob.size,
+      text: typeof resolvedResult.text === 'string' ? resolvedResult.text : '',
+      mimeType: resolvedResult.mimeType ?? contentType,
+      bytes: resolvedResult.bytes ?? uploadBlob.size,
       compressedFromWav,
     };
   } finally {
