@@ -78,6 +78,11 @@ export interface SynthesisJob {
   filename?: string;
   receivedAt?: Date;
   audioUrl?: string;
+  audioBlob?: Blob;
+  durationSec?: number;
+  srtUrl?: string;
+  srtFilename?: string;
+  srtContent?: string;
   errorMessage?: string;
 }
 

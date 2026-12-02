@@ -17,11 +17,13 @@ import {
   DEFAULT_VOICEVOX_URL,
   applySpeakerPriority,
   buildAudioFilename,
+  buildSrtFromLineDurations,
   convertWavBlobToMp3,
   createAudioQuery,
   fetchAvailableApis,
   fetchPrioritySpeakers,
   fetchSpeakers,
+  getWavBlobDurationSeconds,
   mergeWavBlobs,
   normalizeBaseUrl,
   pickRandomSpeakersWithoutDuplicates,
@@ -363,6 +365,36 @@ export default function App() {
     triggerBrowserDownload(job.audioUrl, job.filename);
   }, []);
 
+  const handleDownloadSrt = useCallback((job: SynthesisJob) => {
+    if (!job.srtUrl || !job.srtFilename) return;
+    triggerBrowserDownload(job.srtUrl, job.srtFilename);
+  }, []);
+
+  const handleSendMergedJobToVideo = useCallback((job: SynthesisJob) => {
+    if (!job.srtContent || !job.srtFilename) return;
+    const srtText = job.srtContent.endsWith('\n')
+      ? job.srtContent
+      : `${job.srtContent}\n`;
+    const srtFile = new File([srtText], job.srtFilename, {
+      type: 'application/x-subrip;charset=utf-8',
+    });
+    const audioFile =
+      job.audioBlob && job.filename
+        ? new File([job.audioBlob], job.filename, {
+            type:
+              job.filename.toLowerCase().endsWith('.mp3')
+                ? 'audio/mpeg'
+                : 'audio/wav',
+          })
+        : null;
+    setImportedVideoFiles({
+      id: Date.now(),
+      audioFile,
+      srtFile,
+    });
+    setActiveTab('video');
+  }, []);
+
   const handleClearHistory = useCallback(() => {
     stopPlayback();
     setJobs((prev) => {
@@ -370,6 +402,10 @@ export default function App() {
         if (job.audioUrl) {
           URL.revokeObjectURL(job.audioUrl);
           createdUrlsRef.current.delete(job.audioUrl);
+        }
+        if (job.srtUrl) {
+          URL.revokeObjectURL(job.srtUrl);
+          createdUrlsRef.current.delete(job.srtUrl);
         }
       });
       return [];
@@ -696,6 +732,7 @@ export default function App() {
         );
 
         // Step C: Convert to MP3 if selected, build filename, and save to Downloads
+        const durationSec = await getWavBlobDurationSeconds(blob).catch(() => undefined);
         const outputBlob =
           audioFormat === 'mp3' ? await convertWavBlobToMp3(blob) : blob;
         const filename = buildAudioFilename(
@@ -715,6 +752,8 @@ export default function App() {
           filename,
           receivedAt,
           audioUrl,
+          audioBlob: outputBlob,
+          durationSec,
         });
 
         // Slight spacing between consecutive downloads to prevent browser download throttling
@@ -843,6 +882,8 @@ export default function App() {
 
     try {
       const blobs: Blob[] = [];
+      const lineTimings: { text: string; durationSec: number }[] = [];
+      let totalDurationSec = 0;
       let lastReceivedAt = new Date();
 
       for (let i = 0; i < lines.length; i++) {
@@ -882,6 +923,10 @@ export default function App() {
           controller.signal
         );
 
+        const lineDurationSec = await getWavBlobDurationSeconds(blob);
+        lineTimings.push({ text: lines[i], durationSec: lineDurationSec });
+        totalDurationSec += lineDurationSec;
+
         blobs.push(blob);
         lastReceivedAt = receivedAt;
       }
@@ -906,13 +951,31 @@ export default function App() {
       const audioUrl = URL.createObjectURL(outputBlob);
       createdUrlsRef.current.add(audioUrl);
 
+      const srtContent = buildSrtFromLineDurations(lineTimings);
+      const srtFilename = filename.replace(/\.(wav|mp3)$/i, '.srt');
+      const srtBlob = new Blob(
+        [srtContent.endsWith('\n') ? srtContent : `${srtContent}\n`],
+        { type: 'application/x-subrip;charset=utf-8' }
+      );
+      const srtUrl = URL.createObjectURL(srtBlob);
+      createdUrlsRef.current.add(srtUrl);
+
       triggerBrowserDownload(audioUrl, filename);
+      await sleep(260);
+      if (!controller.signal.aborted) {
+        triggerBrowserDownload(srtUrl, srtFilename);
+      }
 
       updateMergedJob({
         status: 'completed',
         filename,
         receivedAt: lastReceivedAt,
         audioUrl,
+        audioBlob: outputBlob,
+        durationSec: totalDurationSec,
+        srtUrl,
+        srtFilename,
+        srtContent,
       });
     } catch (err) {
       if (controller.signal.aborted) {
@@ -1038,6 +1101,8 @@ export default function App() {
               playingJobId={playingJobId}
               onTogglePlay={handleTogglePlay}
               onDownloadAgain={handleDownloadAgain}
+              onDownloadSrt={handleDownloadSrt}
+              onSendMergedToVideo={handleSendMergedJobToVideo}
               onClearHistory={handleClearHistory}
               resolvedEndpoints={resolvedEndpoints}
               baseUrl={baseUrl}

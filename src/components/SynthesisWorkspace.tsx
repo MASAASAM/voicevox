@@ -19,6 +19,8 @@ import {
   Terminal,
   Link2,
   FileUp,
+  FileText,
+  Film,
   Volume2,
   Layers,
   Shuffle,
@@ -80,6 +82,8 @@ interface SynthesisWorkspaceProps {
   playingJobId: string | null;
   onTogglePlay: (job: SynthesisJob) => void;
   onDownloadAgain: (job: SynthesisJob) => void;
+  onDownloadSrt: (job: SynthesisJob) => void;
+  onSendMergedToVideo: (job: SynthesisJob) => void;
   onClearHistory: () => void;
   resolvedEndpoints: ResolvedEndpoints;
   baseUrl: string;
@@ -128,6 +132,8 @@ export function SynthesisWorkspace({
   playingJobId,
   onTogglePlay,
   onDownloadAgain,
+  onDownloadSrt,
+  onSendMergedToVideo,
   onClearHistory,
   resolvedEndpoints,
   baseUrl,
@@ -1427,12 +1433,21 @@ export function SynthesisWorkspace({
                       </td>
                       <td className="py-3 px-3 max-w-[280px]">
                         {job.filename ? (
-                          <span
-                            className="block font-mono text-xs text-[#374151] truncate"
-                            title={job.filename}
-                          >
-                            {job.filename}
-                          </span>
+                          <div className="space-y-0.5">
+                            <span
+                              className="block font-mono text-xs text-[#374151] truncate"
+                              title={job.filename}
+                            >
+                              {job.filename}
+                            </span>
+                            {typeof job.durationSec === 'number' &&
+                              Number.isFinite(job.durationSec) && (
+                                <span className="block font-mono text-[11px] tabular-nums text-[#6B7280]">
+                                  再生時間 {formatCompactDuration(job.durationSec)}
+                                  {job.srtFilename ? ' · SRT生成済み' : ''}
+                                </span>
+                              )}
+                          </div>
                         ) : (
                           <span className="text-xs text-[#9CA3AF]">—</span>
                         )}
@@ -1465,12 +1480,34 @@ export function SynthesisWorkspace({
                             <button
                               type="button"
                               onClick={() => onDownloadAgain(job)}
-                              aria-label="再ダウンロード"
+                              aria-label="音声を再ダウンロード"
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#374151] bg-white border border-[#D1D5DB] rounded-md hover:bg-[#F3F4F6] transition-colors whitespace-nowrap"
                             >
                               <Download className="w-3 h-3" aria-hidden="true" />
                               <span>再保存</span>
                             </button>
+                            {job.srtUrl && job.srtFilename && (
+                              <button
+                                type="button"
+                                onClick={() => onDownloadSrt(job)}
+                                aria-label="SRT字幕ファイルをダウンロード"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-[#0F8A5F] hover:bg-[#0B6E4B] rounded-md transition-colors whitespace-nowrap"
+                              >
+                                <FileText className="w-3 h-3" aria-hidden="true" />
+                                <span>SRT保存</span>
+                              </button>
+                            )}
+                            {job.srtContent && job.srtFilename && (
+                              <button
+                                type="button"
+                                onClick={() => onSendMergedToVideo(job)}
+                                aria-label="音声とSRTを動画作成へ送る"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#0B6E4B] bg-[#0F8A5F]/10 hover:bg-[#0F8A5F]/15 rounded-md transition-colors whitespace-nowrap"
+                              >
+                                <Film className="w-3 h-3" aria-hidden="true" />
+                                <span>動画作成へ</span>
+                              </button>
+                            )}
                           </div>
                         ) : (
                           <span className="text-xs text-[#9CA3AF]">—</span>
@@ -1486,6 +1523,18 @@ export function SynthesisWorkspace({
       </section>
     </div>
   );
+}
+
+function formatCompactDuration(seconds: number): string {
+  const clamped = Math.max(0, seconds);
+  const h = Math.floor(clamped / 3600);
+  const m = Math.floor((clamped % 3600) / 60);
+  const s = clamped % 60;
+  const sStr = s.toFixed(1).padStart(4, '0');
+  if (h > 0) {
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${sStr}`;
+  }
+  return `${String(m).padStart(2, '0')}:${sStr}`;
 }
 
 function JobStatusLabel({ status }: { status: SynthesisJob['status'] }) {

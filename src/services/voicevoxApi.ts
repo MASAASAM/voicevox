@@ -624,6 +624,63 @@ function encodeWavFromPcm(
   return new Blob([output], { type: 'audio/wav' });
 }
 
+export async function getWavBlobDurationSeconds(blob: Blob): Promise<number> {
+  const buffer = await blob.arrayBuffer();
+  const parsed = parseWavBuffer(buffer);
+  if (parsed) {
+    const bytesPerFrame = (parsed.numChannels * parsed.bitsPerSample) / 8;
+    if (bytesPerFrame > 0 && parsed.sampleRate > 0) {
+      return parsed.pcmBytes.byteLength / (bytesPerFrame * parsed.sampleRate);
+    }
+  }
+
+  // Fallback via Web Audio API if WAV uses a non-PCM encoding
+  const audioCtx = new AudioContext();
+  try {
+    const decoded = await audioCtx.decodeAudioData(buffer.slice(0));
+    return decoded.duration;
+  } finally {
+    await audioCtx.close();
+  }
+}
+
+function formatSrtTimeMs(ms: number): string {
+  const clamped = Math.max(0, Math.round(ms));
+  const hours = Math.floor(clamped / 3600000);
+  const minutes = Math.floor((clamped % 3600000) / 60000);
+  const seconds = Math.floor((clamped % 60000) / 1000);
+  const millis = clamped % 1000;
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(
+    2,
+    '0'
+  )}:${String(seconds).padStart(2, '0')},${String(millis).padStart(3, '0')}`;
+}
+
+export function buildSrtFromLineDurations(
+  items: { text: string; durationSec: number }[]
+): string {
+  const blocks: string[] = [];
+  let cursorSec = 0;
+
+  for (let i = 0; i < items.length; i++) {
+    const text = items[i].text.trim();
+    const safeDuration =
+      Number.isFinite(items[i].durationSec) && items[i].durationSec > 0
+        ? items[i].durationSec
+        : 0;
+    const startMs = Math.round(cursorSec * 1000);
+    cursorSec += safeDuration;
+    const endMs = Math.max(startMs, Math.round(cursorSec * 1000));
+
+    if (!text) continue;
+    blocks.push(
+      `${blocks.length + 1}\n${formatSrtTimeMs(startMs)} --> ${formatSrtTimeMs(endMs)}\n${text}`
+    );
+  }
+
+  return blocks.join('\n\n');
+}
+
 export async function mergeWavBlobs(blobs: Blob[]): Promise<Blob> {
   if (blobs.length === 0) {
     throw new Error('結合する音声データがありません。');
