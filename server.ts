@@ -3348,8 +3348,10 @@ async function startServer() {
           displayArgs.push(...commonTail);
           execArgs.push(...commonTail);
 
-          ffmpegCommandDisplay = `ffmpeg ${displayArgs
-            .map((arg) => (/[\s'":,=]/.test(arg) ? `"${arg}"` : arg))
+          const formatShellToken = (token: string) =>
+            /[\s'":,=]/.test(token) ? `"${token}"` : token;
+          ffmpegCommandDisplay = `${formatShellToken(ffmpegBin)} ${displayArgs
+            .map(formatShellToken)
             .join(' ')}`;
 
           updateVideoJob(job, {
@@ -3359,6 +3361,7 @@ async function startServer() {
               audioDuration !== null
                 ? `00:00 / ${formatSecCompact(audioDuration)}`
                 : undefined,
+            executedCommand: ffmpegCommandDisplay,
           });
 
           let progressBuf = '';
@@ -3429,7 +3432,6 @@ async function startServer() {
           });
 
           job.outputPath = path.join(workDir, outputFilename);
-          const asciiCmd = ffmpegCommandDisplay.replace(/[^\x20-\x7e]/g, '');
 
           updateVideoJob(job, {
             status: 'completed',
@@ -3437,7 +3439,7 @@ async function startServer() {
             stage: '動画の作成が完了しました',
             durationSec: audioDuration,
             appliedMaxChars: maxUnitsPerLine,
-            executedCommand: asciiCmd || null,
+            executedCommand: ffmpegCommandDisplay || null,
           });
         } catch (err) {
           const failedStage = job.snapshot.stage;
@@ -3506,7 +3508,10 @@ async function startServer() {
         res.setHeader('X-Video-Max-Chars', String(job.snapshot.appliedMaxChars));
       }
       if (job.snapshot.executedCommand) {
-        res.setHeader('X-FFmpeg-Command', job.snapshot.executedCommand);
+        const asciiCmd = job.snapshot.executedCommand.replace(/[^\x20-\x7e]/g, '');
+        if (asciiCmd) {
+          res.setHeader('X-FFmpeg-Command', asciiCmd);
+        }
       }
 
       const stream = createReadStream(job.outputPath);
