@@ -79,6 +79,7 @@ export interface VideoProgressUpdate {
   percent: number;
   stage: string;
   detail?: string;
+  executedCommand?: string | null;
 }
 
 export interface CreateVideoResult {
@@ -317,9 +318,23 @@ export async function createVideoWithFfmpeg(
   }
 
   let currentPercent = 0;
-  const emitProgress = (percent: number, stage: string, detail?: string) => {
+  let lastExecutedCommand: string | null = null;
+  const emitProgress = (
+    percent: number,
+    stage: string,
+    detail?: string,
+    executedCommand?: string | null
+  ) => {
     currentPercent = Math.max(currentPercent, Math.min(100, Math.round(percent)));
-    onProgress?.({ percent: currentPercent, stage, detail });
+    if (executedCommand) {
+      lastExecutedCommand = executedCommand;
+    }
+    onProgress?.({
+      percent: currentPercent,
+      stage,
+      detail,
+      executedCommand: lastExecutedCommand,
+    });
   };
 
   emitProgress(1, '音声・画像・字幕ファイルを送信中...');
@@ -401,19 +416,37 @@ export async function createVideoWithFfmpeg(
         }),
       onEvent: (evt) => {
         lastStage = evt.stage || lastStage;
+        if (evt.executedCommand) {
+          lastExecutedCommand = evt.executedCommand;
+        }
         if (evt.status === 'running') {
-          emitProgress(Math.min(98, evt.percent), evt.stage, evt.detail);
+          emitProgress(
+            Math.min(98, evt.percent),
+            evt.stage,
+            evt.detail,
+            evt.executedCommand
+          );
           return false;
         }
         if (evt.status === 'completed') {
-          emitProgress(99, 'MP4 ファイルをダウンロード中...');
+          emitProgress(
+            99,
+            'MP4 ファイルをダウンロード中...',
+            undefined,
+            evt.executedCommand
+          );
           completedEvent = evt;
           return true;
         }
         if (evt.status === 'failed') {
+          const baseDetails = evt.errorDetails ?? { stage: evt.stage };
+          const mergedDetails: VideoApiErrorDetails =
+            !baseDetails.command && lastExecutedCommand
+              ? { ...baseDetails, command: lastExecutedCommand }
+              : baseDetails;
           throw new VideoApiError(
             evt.error || 'FFmpeg による動画作成に失敗しました。',
-            evt.errorDetails ?? { stage: evt.stage }
+            mergedDetails
           );
         }
         if (evt.status === 'cancelled') {
@@ -469,8 +502,9 @@ export async function createVideoWithFfmpeg(
         : (resolvedCompleted.appliedMaxChars ?? null);
 
     const executedCommand =
-      resultRes.headers.get('X-FFmpeg-Command') ??
       resolvedCompleted.executedCommand ??
+      lastExecutedCommand ??
+      resultRes.headers.get('X-FFmpeg-Command') ??
       null;
 
     return { blob, durationSec, executedCommand, appliedMaxChars };

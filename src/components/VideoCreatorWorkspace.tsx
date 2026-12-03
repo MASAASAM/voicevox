@@ -80,6 +80,31 @@ function detectDefaultShell(): LocalShellTarget {
   return 'posix';
 }
 
+async function copyTextToClipboard(text: string): Promise<void> {
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Fallback to execCommand below
+    }
+  }
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '-9999px';
+  textarea.style.left = '-9999px';
+  document.body.appendChild(textarea);
+  textarea.focus();
+  textarea.select();
+  const ok = document.execCommand('copy');
+  document.body.removeChild(textarea);
+  if (!ok) {
+    throw new Error('Clipboard copy failed');
+  }
+}
+
 export interface ImportedVideoFiles {
   id: number;
   audioFile: File | null;
@@ -451,6 +476,8 @@ export function VideoCreatorWorkspace({
     setProgress({ percent: 0, stage: '動画作成を準備中...' });
     setErrorMessage(null);
     setErrorDetails(null);
+    setExecutedCommand(null);
+    setCopiedExecutedCmd(false);
 
     try {
       const parsedMaxChars = maxCharsInput.trim()
@@ -483,7 +510,12 @@ export function VideoCreatorWorkspace({
           tune,
           faststart,
         },
-        (nextProgress) => setProgress(nextProgress),
+        (nextProgress) => {
+          setProgress(nextProgress);
+          if (nextProgress.executedCommand) {
+            setExecutedCommand(nextProgress.executedCommand);
+          }
+        },
         controller.signal
       );
 
@@ -498,7 +530,9 @@ export function VideoCreatorWorkspace({
       setVideoFilename(nextFilename);
       setVideoSizeBytes(result.blob.size);
       setVideoDurationSec(result.durationSec ?? audioDuration);
-      setExecutedCommand(result.executedCommand);
+      if (result.executedCommand) {
+        setExecutedCommand(result.executedCommand);
+      }
 
       triggerBrowserDownload(nextVideoUrl, nextFilename);
     } catch (err) {
@@ -508,6 +542,9 @@ export function VideoCreatorWorkspace({
       if (err instanceof VideoApiError) {
         setErrorMessage(err.message);
         setErrorDetails(err.details);
+        if (err.details?.command) {
+          setExecutedCommand((prev) => prev || err.details?.command || null);
+        }
       } else {
         const message =
           err instanceof Error ? err.message : '動画の作成に失敗しました。';
@@ -536,7 +573,7 @@ export function VideoCreatorWorkspace({
 
   const handleCopyLocalCommand = async () => {
     try {
-      await navigator.clipboard.writeText(localFfmpegCommand);
+      await copyTextToClipboard(localFfmpegCommand);
       setCopiedLocalCmd(true);
       setTimeout(() => setCopiedLocalCmd(false), 1800);
     } catch {
@@ -547,7 +584,7 @@ export function VideoCreatorWorkspace({
   const handleCopyExecutedCommand = async () => {
     if (!executedCommand) return;
     try {
-      await navigator.clipboard.writeText(executedCommand);
+      await copyTextToClipboard(executedCommand);
       setCopiedExecutedCmd(true);
       setTimeout(() => setCopiedExecutedCmd(false), 1800);
     } catch {
@@ -1336,6 +1373,55 @@ export function VideoCreatorWorkspace({
                   )}
                 </div>
               </div>
+
+              {(isCreating || executedCommand) && (
+                <div className="p-4 rounded-xl border border-[#E5E7EB] bg-[#F8F9FA] space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Terminal
+                        className="w-4 h-4 text-[#0F8A5F] shrink-0"
+                        aria-hidden="true"
+                      />
+                      <span className="text-xs font-semibold text-[#111827]">
+                        {isCreating
+                          ? '実行中の FFmpeg コマンド'
+                          : '実行された FFmpeg コマンド'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!executedCommand}
+                      onClick={() => void handleCopyExecutedCommand()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#374151] bg-white border border-[#D1D5DB] rounded-lg hover:bg-[#F3F4F6] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+                    >
+                      {copiedExecutedCmd ? (
+                        <>
+                          <Check
+                            className="w-3.5 h-3.5 text-[#0F8A5F]"
+                            aria-hidden="true"
+                          />
+                          <span>コピーしました</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>コマンドをコピー</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  {executedCommand ? (
+                    <pre className="p-3.5 rounded-lg bg-[#111827] text-[#F9FAFB] text-xs font-mono leading-relaxed overflow-x-auto whitespace-pre-wrap break-all select-all">
+                      {executedCommand}
+                    </pre>
+                  ) : (
+                    <div className="p-3.5 rounded-lg bg-[#111827] text-[#9CA3AF] text-xs font-mono">
+                      FFmpeg 実行コマンドを準備中...
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             <div className="p-4 rounded-xl border border-[#E5E7EB] bg-white space-y-3">
@@ -1469,34 +1555,6 @@ export function VideoCreatorWorkspace({
               className="max-w-full max-h-[480px] rounded-lg"
             />
           </div>
-
-          {executedCommand && (
-            <div className="px-6 py-3 bg-[#F9FAFB] border-t border-[#E5E7EB] flex items-center justify-between gap-3">
-              <p
-                className="text-[11px] font-mono text-[#4B5563] truncate"
-                title={executedCommand}
-              >
-                実行コマンド: {executedCommand}
-              </p>
-              <button
-                type="button"
-                onClick={() => void handleCopyExecutedCommand()}
-                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-[#374151] bg-white border border-[#D1D5DB] rounded-md hover:bg-[#F3F4F6] shrink-0 whitespace-nowrap"
-              >
-                {copiedExecutedCmd ? (
-                  <>
-                    <Check className="w-3 h-3 text-[#0F8A5F]" aria-hidden="true" />
-                    <span>コピー済み</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3 h-3" aria-hidden="true" />
-                    <span>コピー</span>
-                  </>
-                )}
-              </button>
-            </div>
-          )}
         </section>
       )}
     </div>
