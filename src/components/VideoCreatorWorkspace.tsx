@@ -130,8 +130,8 @@ export function VideoCreatorWorkspace({
 
   // FFmpeg encoding options
   const [videoCodec, setVideoCodec] = useState<VideoCodecOption>('libx264');
-  const [preset, setPreset] = useState<VideoPresetOption>('ultrafast');
-  const [crf, setCrf] = useState<number>(23);
+  const [preset, setPreset] = useState<VideoPresetOption>('medium');
+  const [crf, setCrf] = useState<number>(30);
   const [fps, setFps] = useState<VideoFpsOption>('auto');
   const [audioBitrate, setAudioBitrate] = useState<AudioBitrateOption>('192k');
   const [tune, setTune] = useState<VideoTuneOption>('stillimage');
@@ -430,8 +430,8 @@ export function VideoCreatorWorkspace({
       ffmpegCaps?.recommendedCodec ??
         (ffmpegCaps?.hasIntelQsvHevc ? 'hevc_qsv' : 'libx264')
     );
-    setPreset('ultrafast');
-    setCrf(23);
+    setPreset('medium');
+    setCrf(30);
     setFps('auto');
     setAudioBitrate('192k');
     setTune('stillimage');

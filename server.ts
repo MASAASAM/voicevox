@@ -2137,18 +2137,18 @@ async function startServer() {
         return;
       }
 
-      const rawPreset = String(req.body?.preset ?? 'ultrafast');
+      const rawPreset = String(req.body?.preset ?? 'medium');
       const preset: VideoPresetOption = ALLOWED_VIDEO_PRESETS.includes(
         rawPreset as VideoPresetOption
       )
         ? (rawPreset as VideoPresetOption)
-        : 'ultrafast';
+        : 'medium';
 
-      const parsedCrf = Number.parseInt(String(req.body?.crf ?? '23'), 10);
+      const parsedCrf = Number.parseInt(String(req.body?.crf ?? '30'), 10);
       const crf =
         Number.isFinite(parsedCrf) && parsedCrf >= 15 && parsedCrf <= 35
           ? parsedCrf
-          : 23;
+          : 30;
 
       const rawFps = String(req.body?.fps ?? 'auto');
       const fps: VideoFpsOption = ALLOWED_VIDEO_FPS.includes(rawFps as VideoFpsOption)
@@ -3132,18 +3132,18 @@ async function startServer() {
         return;
       }
 
-      const rawPreset = String(req.body?.preset ?? 'ultrafast');
+      const rawPreset = String(req.body?.preset ?? 'medium');
       const preset: VideoPresetOption = ALLOWED_VIDEO_PRESETS.includes(
         rawPreset as VideoPresetOption
       )
         ? (rawPreset as VideoPresetOption)
-        : 'ultrafast';
+        : 'medium';
 
-      const parsedCrf = Number.parseInt(String(req.body?.crf ?? '23'), 10);
+      const parsedCrf = Number.parseInt(String(req.body?.crf ?? '30'), 10);
       const crf =
         Number.isFinite(parsedCrf) && parsedCrf >= 15 && parsedCrf <= 35
           ? parsedCrf
-          : 23;
+          : 30;
 
       const rawFps = String(req.body?.fps ?? 'auto');
       const fps: VideoFpsOption = ALLOWED_VIDEO_FPS.includes(rawFps as VideoFpsOption)
