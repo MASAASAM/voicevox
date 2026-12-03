@@ -162,12 +162,18 @@ export function VideoCreatorWorkspace({
   const subtitleInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const lastImportedIdRef = useRef<number | null>(null);
+  const userChangedCodecRef = useRef<boolean>(false);
 
   const checkFfmpeg = useCallback(async (refresh = false) => {
     setCheckingFfmpeg(true);
     try {
       const caps = await fetchFfmpegCapabilities(refresh);
       setFfmpegCaps(caps);
+      if (!userChangedCodecRef.current) {
+        const nextDefault: VideoCodecOption =
+          caps.recommendedCodec ?? (caps.hasIntelQsvHevc ? 'hevc_qsv' : 'libx264');
+        setVideoCodec(nextDefault);
+      }
     } catch {
       setFfmpegCaps(null);
     } finally {
@@ -419,7 +425,11 @@ export function VideoCreatorWorkspace({
     setMaxCharsInput('25');
     setFontName('auto');
     setOutline(2);
-    setVideoCodec('libx264');
+    userChangedCodecRef.current = false;
+    setVideoCodec(
+      ffmpegCaps?.recommendedCodec ??
+        (ffmpegCaps?.hasIntelQsvHevc ? 'hevc_qsv' : 'libx264')
+    );
     setPreset('ultrafast');
     setCrf(23);
     setFps('auto');
@@ -1121,9 +1131,14 @@ export function VideoCreatorWorkspace({
               <h3 className="text-xs font-semibold text-[#111827]">
                 FFmpeg エンコードオプション
               </h3>
-              {executionMode === 'direct' && ffmpegCaps?.available && (
+              {ffmpegCaps?.available && (
                 <span className="text-[11px] text-[#6B7280] font-mono">
-                  検出コーデック: {ffmpegCaps.encoders.join(', ')}
+                  {ffmpegCaps.hasIntelQsvHevc
+                    ? 'Intel GPU (QSV H.265) 検出済み'
+                    : 'Intel GPU 未検出（CPU 標準）'}
+                  {executionMode === 'direct'
+                    ? ` · 検出コーデック: ${ffmpegCaps.encoders.join(', ')}`
+                    : ''}
                 </span>
               )}
             </div>
@@ -1137,9 +1152,10 @@ export function VideoCreatorWorkspace({
                 <select
                   value={videoCodec}
                   disabled={isCreating}
-                  onChange={(e) =>
-                    setVideoCodec(e.target.value as VideoCodecOption)
-                  }
+                  onChange={(e) => {
+                    userChangedCodecRef.current = true;
+                    setVideoCodec(e.target.value as VideoCodecOption);
+                  }}
                   className="px-2.5 py-1.5 text-xs bg-white border border-[#D1D5DB] rounded-lg text-[#111827] focus:border-[#0F8A5F] focus:outline-none"
                 >
                   {VIDEO_CODEC_OPTIONS.map((c) => {

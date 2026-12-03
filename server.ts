@@ -414,9 +414,45 @@ interface FfmpegCapabilities {
   version: string | null;
   encoders: VideoCodecOption[];
   hasSubtitlesFilter: boolean;
+  hasIntelQsvHevc: boolean;
+  recommendedCodec: VideoCodecOption;
 }
 
 let cachedFfmpegCaps: { caps: FfmpegCapabilities; checkedAt: number } | null = null;
+
+async function probeIntelQsvHevcAvailable(bin: string): Promise<boolean> {
+  try {
+    await runProcess(
+      bin,
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-f',
+        'lavfi',
+        '-i',
+        'color=c=black:s=256x256:d=0.1',
+        '-frames:v',
+        '1',
+        '-vf',
+        'format=nv12',
+        '-c:v',
+        'hevc_qsv',
+        '-f',
+        'null',
+        '-',
+      ],
+      {
+        cwd: os.tmpdir(),
+        timeoutMs: 5000,
+        captureStdout: false,
+      }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 async function detectFfmpegCapabilities(forceRefresh = false): Promise<FfmpegCapabilities> {
   const now = Date.now();
@@ -457,6 +493,12 @@ async function detectFfmpegCapabilities(forceRefresh = false): Promise<FfmpegCap
       detectedEncoderNames.has(codec)
     );
     const hasSubtitlesFilter = /\bsubtitles\b/i.test(filtersRes.stdout);
+    const hasIntelQsvHevc = encoders.includes('hevc_qsv')
+      ? await probeIntelQsvHevcAvailable(bin)
+      : false;
+    const recommendedCodec: VideoCodecOption = hasIntelQsvHevc
+      ? 'hevc_qsv'
+      : 'libx264';
 
     const caps: FfmpegCapabilities = {
       available: true,
@@ -464,6 +506,8 @@ async function detectFfmpegCapabilities(forceRefresh = false): Promise<FfmpegCap
       version,
       encoders: encoders.length > 0 ? encoders : ['libx264'],
       hasSubtitlesFilter,
+      hasIntelQsvHevc,
+      recommendedCodec,
     };
     cachedFfmpegCaps = { caps, checkedAt: now };
     return caps;
@@ -474,6 +518,8 @@ async function detectFfmpegCapabilities(forceRefresh = false): Promise<FfmpegCap
       version: null,
       encoders: [],
       hasSubtitlesFilter: false,
+      hasIntelQsvHevc: false,
+      recommendedCodec: 'libx264',
     };
     cachedFfmpegCaps = { caps, checkedAt: now };
     return caps;

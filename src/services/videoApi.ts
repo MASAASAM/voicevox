@@ -48,6 +48,8 @@ export interface FfmpegCapabilities {
   version: string | null;
   encoders: VideoCodecOption[];
   hasSubtitlesFilter: boolean;
+  hasIntelQsvHevc?: boolean;
+  recommendedCodec?: VideoCodecOption;
 }
 
 export interface VideoEncodingOptions {
