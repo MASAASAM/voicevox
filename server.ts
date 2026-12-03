@@ -2137,12 +2137,12 @@ async function startServer() {
         return;
       }
 
-      const rawPreset = String(req.body?.preset ?? 'medium');
+      const rawPreset = String(req.body?.preset ?? 'slow');
       const preset: VideoPresetOption = ALLOWED_VIDEO_PRESETS.includes(
         rawPreset as VideoPresetOption
       )
         ? (rawPreset as VideoPresetOption)
-        : 'medium';
+        : 'slow';
 
       const parsedCrf = Number.parseInt(String(req.body?.crf ?? '30'), 10);
       const crf =
@@ -3132,12 +3132,12 @@ async function startServer() {
         return;
       }
 
-      const rawPreset = String(req.body?.preset ?? 'medium');
+      const rawPreset = String(req.body?.preset ?? 'slow');
       const preset: VideoPresetOption = ALLOWED_VIDEO_PRESETS.includes(
         rawPreset as VideoPresetOption
       )
         ? (rawPreset as VideoPresetOption)
-        : 'medium';
+        : 'slow';
 
       const parsedCrf = Number.parseInt(String(req.body?.crf ?? '30'), 10);
       const crf =
