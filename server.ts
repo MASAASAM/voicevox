@@ -3631,7 +3631,7 @@ export class ErrorOverlay extends HTMLElement {}
 
   const port = Number(process.env.PORT) || 3000;
   const httpServer = app.listen(port, '0.0.0.0', () => {
-    console.log(`NHMasaazu Studio server listening on http://0.0.0.0:${port}`);
+    console.log(`VV Studio server listening on http://0.0.0.0:${port}`);
   });
   httpServer.requestTimeout = 0;
   httpServer.timeout = 0;

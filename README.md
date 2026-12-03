@@ -1,8 +1,8 @@
-# NHMasaazu Studio 操作マニュアル
+# VV Studio 操作マニュアル
 
 ## 1. 概要
 
-NHMasaazu Studio は、VOICEVOX エンジンによる音声合成、音声ファイルの文字起こし、タイムスタンプ付き字幕（SRT）の作成、FFmpeg を用いた字幕付き MP4 動画の作成までをブラウザ上で一貫して行える統合スタジオツールです。
+VV Studio は、VOICEVOX エンジンによる音声合成、音声ファイルの文字起こし、タイムスタンプ付き字幕（SRT）の作成、FFmpeg を用いた字幕付き MP4 動画の作成までをブラウザ上で一貫して行える統合スタジオツールです。
 
 ### 主な特徴
 
@@ -248,12 +248,40 @@ VOICEVOX エンジンと連携し、入力した複数行のテキストを音�
 ## 7. 関連リンク（VOICEVOX）
 
 - VOICEVOX 公式サイト: <https://voicevox.hiroshiba.jp/>
-　
+
 ---
 
-## 8. 免責事項
+## 8. 謝辞（利用ライブラリ・ツール）
 
-- 本システム（NHMasaazu Studio）は非公式の連携ツールであり、VOICEVOX 開発元・各キャラクター権利元・FFmpeg・Whisper 等の各プロジェクトとは一切関係ありません。
+VV Studio は、以下の優れたオープンソースプロジェクト・ライブラリおよびツールの力によって成り立っています。開発・保守に携わるすべてのコントリビューターの皆様に心より感謝申し上げます。
+
+### 連携エンジン・外部ツール
+- **[VOICEVOX](https://voicevox.hiroshiba.jp/)** — 音声合成エンジン
+- **[FFmpeg / FFprobe](https://ffmpeg.org/)** — 動画エンコード・字幕合成・音声解析
+- **[OpenAI Whisper](https://github.com/openai/whisper)** — ローカル音声文字起こし
+- **[Google Gen AI SDK (`@google/genai`)](https://github.com/googleapis/js-genai)** — Gemini API による音声文字起こし連携
+- **[Cloudflare Tunnel (`cloudflared`)](https://github.com/cloudflare/cloudflared)** — ローカル VOICEVOX エンジンとの外部接続トンネリング
+
+### フロントエンド・音声変換ライブラリ
+- **[React](https://react.dev/)** (`react` / `react-dom`) — UI 構築ライブラリ
+- **[TypeScript](https://www.typescriptlang.org/)** — 静的型付け言語
+- **[Vite](https://vite.dev/)** (`vite` / `@vitejs/plugin-react`) — フロントエンドビルドツール
+- **[Tailwind CSS](https://tailwindcss.com/)** (`tailwindcss` / `@tailwindcss/vite`) — CSS フレームワーク
+- **[Lucide](https://lucide.dev/)** (`lucide-react`) — アイコンセット
+- **[Motion](https://motion.dev/)** (`motion`) — UI アニメーションライブラリ
+- **[@breezystack/lamejs](https://github.com/breezystack/lamejs)** — ブラウザ上での WAV → MP3 エンコード
+
+### バックエンド・開発ツール
+- **[Express](https://expressjs.com/)** — ローカル API・プロキシ・進捗通知（SSE）サーバー
+- **[Multer](https://github.com/expressjs/multer)** — 音声・画像・字幕ファイルのアップロード処理
+- **[dotenv](https://github.com/motdotla/dotenv)** — `.env` 環境変数の読み込み
+- **[tsx](https://tsx.is/)** / **[esbuild](https://esbuild.github.io/)** — TypeScript 実行・高速バンドル
+
+---
+
+## 9. 免責事項
+
+- 本システム（VV Studio）は非公式の連携ツールであり、VOICEVOX 開発元・各キャラクター権利元・FFmpeg・Whisper 等の各プロジェクトとは一切関係ありません。
 - 本システムの利用により生じたいかなる損害（データ損失、生成物の誤り、外部サービスおよび API の利用料金、第三者とのトラブル等）についても、作成者は一切の責任を負いません。
 - 生成した音声・字幕・動画の利用および公開にあたっては、著作権・肖像権・各音声ライブラリおよび外部ツールの利用規約をご確認のうえ、利用者ご自身の責任においてご使用ください。
 - 本システムの仕様・機能は予告なく変更または提供を終了する場合があります。

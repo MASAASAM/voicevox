@@ -1025,7 +1025,7 @@ export default function App() {
         <header className="h-16 px-6 bg-white border-b border-[#E5E7EB] flex items-center justify-between gap-8 shrink-0">
           <div className="flex items-center gap-2 text-sm min-w-0">
             <span className="text-[#6B7280] whitespace-nowrap">
-              NHMasaazu Studio
+              VV Studio
             </span>
             <span className="text-[#D1D5DB]" aria-hidden="true">
               /
