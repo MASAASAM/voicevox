@@ -120,7 +120,7 @@ export function VideoCreatorWorkspace({
   );
 
   // Basic & subtitle options
-  const [resolution, setResolution] = useState<VideoResolutionPreset>('1920x1080');
+  const [resolution, setResolution] = useState<VideoResolutionPreset>('1280x720');
   const [fontSize, setFontSize] = useState<number>(24);
   const [alignment, setAlignment] = useState<SubtitleAlignment>('bottom');
   const [marginV, setMarginV] = useState<number>(28);
@@ -412,7 +412,7 @@ export function VideoCreatorWorkspace({
   };
 
   const handleResetEncodingOptions = () => {
-    setResolution('1920x1080');
+    setResolution('1280x720');
     setAlignment('bottom');
     setFontSize(24);
     setMarginV(28);

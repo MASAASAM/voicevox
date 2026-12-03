@@ -72,7 +72,7 @@ export function Sidebar({
         {/* Brand Zone */}
         <div className="h-16 px-6 flex items-center border-b border-[#E5E7EB]">
           <span className="text-[17px] font-bold tracking-tight text-[#111827] whitespace-nowrap">
-            VOICEVOX Studio
+            NHMasaazu Studio
           </span>
         </div>
 

@@ -13,6 +13,7 @@ export type VideoCodecOption =
   | 'libx265'
   | 'h264_nvenc'
   | 'h264_qsv'
+  | 'hevc_qsv'
   | 'h264_amf'
   | 'h264_videotoolbox';
 
@@ -94,6 +95,7 @@ export const VIDEO_CODEC_OPTIONS: {
   { id: 'libx265', label: 'H.265 / libx265（CPU・高圧縮）', shortLabel: 'libx265' },
   { id: 'h264_nvenc', label: 'H.264 / NVENC（NVIDIA GPU）', shortLabel: 'h264_nvenc' },
   { id: 'h264_qsv', label: 'H.264 / QSV（Intel GPU）', shortLabel: 'h264_qsv' },
+  { id: 'hevc_qsv', label: 'H.265 / QSV（Intel GPU・高圧縮）', shortLabel: 'hevc_qsv' },
   { id: 'h264_amf', label: 'H.264 / AMF（AMD GPU）', shortLabel: 'h264_amf' },
   {
     id: 'h264_videotoolbox',
@@ -643,8 +645,12 @@ export function buildLocalFfmpegCommand(input: LocalCommandBuildInput): string {
     options.fontName !== 'auto' ? `FontName=${options.fontName},` : '';
   const forceStyle = `${fontPart}FontSize=${options.fontSize},Alignment=${assAlignment},MarginV=${options.marginV},MarginL=${marginLR},MarginR=${marginLR},Outline=${options.outline},Shadow=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000`;
 
+  const outputPixFmt =
+    options.videoCodec === 'h264_qsv' || options.videoCodec === 'hevc_qsv'
+      ? 'nv12'
+      : 'yuv420p';
   const escapedSrt = escapeSubtitlesFilterFilename(subtitleFilename);
-  const vfFilter = `${scalePart},subtitles=${escapedSrt}:force_style='${forceStyle}',format=yuv420p`;
+  const vfFilter = `${scalePart},subtitles=${escapedSrt}:force_style='${forceStyle}',format=${outputPixFmt}`;
 
   const args: string[] = ['-hide_banner'];
   if (isGif) {
@@ -683,7 +689,7 @@ export function buildLocalFfmpegCommand(input: LocalCommandBuildInput): string {
       slow: 'p6',
     };
     args.push('-preset', nvencMap[options.preset], '-rc', 'vbr', '-cq', String(options.crf), '-b:v', '0');
-  } else if (options.videoCodec === 'h264_qsv') {
+  } else if (options.videoCodec === 'h264_qsv' || options.videoCodec === 'hevc_qsv') {
     const qsvMap: Record<VideoPresetOption, string> = {
       ultrafast: 'veryfast',
       superfast: 'veryfast',
@@ -693,6 +699,9 @@ export function buildLocalFfmpegCommand(input: LocalCommandBuildInput): string {
       slow: 'slow',
     };
     args.push('-preset', qsvMap[options.preset], '-global_quality', String(options.crf));
+    if (options.videoCodec === 'hevc_qsv') {
+      args.push('-tag:v', 'hvc1');
+    }
   } else if (options.videoCodec === 'h264_amf') {
     const amfQuality =
       options.preset === 'ultrafast' ||
@@ -708,7 +717,7 @@ export function buildLocalFfmpegCommand(input: LocalCommandBuildInput): string {
     args.push('-q:v', String(vtQuality));
   }
 
-  args.push('-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', options.audioBitrate);
+  args.push('-pix_fmt', outputPixFmt, '-c:a', 'aac', '-b:a', options.audioBitrate);
   if (options.faststart) {
     args.push('-movflags', '+faststart');
   }

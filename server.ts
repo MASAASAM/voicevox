@@ -323,6 +323,7 @@ type VideoCodecOption =
   | 'libx265'
   | 'h264_nvenc'
   | 'h264_qsv'
+  | 'hevc_qsv'
   | 'h264_amf'
   | 'h264_videotoolbox';
 type VideoPresetOption =
@@ -349,6 +350,7 @@ const ALLOWED_VIDEO_CODECS: readonly VideoCodecOption[] = [
   'libx265',
   'h264_nvenc',
   'h264_qsv',
+  'hevc_qsv',
   'h264_amf',
   'h264_videotoolbox',
 ];
@@ -518,7 +520,7 @@ function buildVideoCodecArgs(
     return args;
   }
 
-  if (codec === 'h264_qsv') {
+  if (codec === 'h264_qsv' || codec === 'hevc_qsv') {
     const qsvPresetMap: Record<VideoPresetOption, string> = {
       ultrafast: 'veryfast',
       superfast: 'veryfast',
@@ -528,6 +530,9 @@ function buildVideoCodecArgs(
       slow: 'slow',
     };
     args.push('-preset', qsvPresetMap[preset], '-global_quality', String(crf));
+    if (codec === 'hevc_qsv') {
+      args.push('-tag:v', 'hvc1');
+    }
     return args;
   }
 
@@ -547,6 +552,10 @@ function buildVideoCodecArgs(
   const vtQuality = Math.min(95, Math.max(30, Math.round(115 - crf * 2.1)));
   args.push('-q:v', String(vtQuality));
   return args;
+}
+
+function getOutputPixelFormat(codec: VideoCodecOption): 'nv12' | 'yuv420p' {
+  return codec === 'h264_qsv' || codec === 'hevc_qsv' ? 'nv12' : 'yuv420p';
 }
 
 function detectImageKind(buffer: Buffer): ImageKind | null {
@@ -2022,14 +2031,14 @@ async function startServer() {
         return;
       }
 
-      const rawResolution = String(req.body?.resolution ?? '1920x1080');
+      const rawResolution = String(req.body?.resolution ?? '1280x720');
       const resolution: VideoResolutionPreset =
         rawResolution === 'source' ||
         rawResolution === '1280x720' ||
         rawResolution === '1920x1080' ||
         rawResolution === '1080x1920'
           ? rawResolution
-          : '1920x1080';
+          : '1280x720';
 
       const parsedFontSize = Number.parseInt(String(req.body?.fontSize ?? '24'), 10);
       const fontSize =
@@ -2194,11 +2203,12 @@ async function startServer() {
         const fontStylePart = resolvedFontName ? `FontName=${resolvedFontName},` : '';
         const forceStyle = `${fontStylePart}FontSize=${fontSize},Alignment=${assAlignment},MarginV=${marginV},MarginL=${marginLR},MarginR=${marginLR},Outline=${outline},Shadow=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000`;
 
+        const outputPixFmt = getOutputPixelFormat(videoCodec);
         const ffmpegArgs: string[] = ['-hide_banner', '-loglevel', 'error'];
         let vfFilter: string;
 
         if (animatedGif) {
-          vfFilter = `${scaleFilter},subtitles=${srtFilename}:force_style='${forceStyle}',format=yuv420p`;
+          vfFilter = `${scaleFilter},subtitles=${srtFilename}:force_style='${forceStyle}',format=${outputPixFmt}`;
           ffmpegArgs.push('-stream_loop', '-1', '-i', bgFilename);
         } else {
           // Pre-scale static background image (JPEG/PNG/static GIF) once so FFmpeg does not rescale thousands of frames
@@ -2228,7 +2238,7 @@ async function startServer() {
           );
 
           const staticFps = fps === 'auto' ? '5' : fps;
-          vfFilter = `subtitles=${srtFilename}:force_style='${forceStyle}',format=yuv420p`;
+          vfFilter = `subtitles=${srtFilename}:force_style='${forceStyle}',format=${outputPixFmt}`;
           ffmpegArgs.push('-loop', '1', '-framerate', staticFps, '-i', scaledBgFilename);
         }
 
@@ -2244,7 +2254,7 @@ async function startServer() {
         );
         ffmpegArgs.push(
           '-pix_fmt',
-          'yuv420p',
+          outputPixFmt,
           '-c:a',
           'aac',
           '-b:a',
@@ -3016,14 +3026,14 @@ async function startServer() {
         return;
       }
 
-      const rawResolution = String(req.body?.resolution ?? '1920x1080');
+      const rawResolution = String(req.body?.resolution ?? '1280x720');
       const resolution: VideoResolutionPreset =
         rawResolution === 'source' ||
         rawResolution === '1280x720' ||
         rawResolution === '1920x1080' ||
         rawResolution === '1080x1920'
           ? rawResolution
-          : '1920x1080';
+          : '1280x720';
 
       const parsedFontSize = Number.parseInt(String(req.body?.fontSize ?? '24'), 10);
       const fontSize =
@@ -3216,10 +3226,11 @@ async function startServer() {
             '-progress',
             'pipe:1',
           ];
+          const outputPixFmt = getOutputPixelFormat(videoCodec);
           let vfFilter: string;
 
           if (animatedGif) {
-            vfFilter = `${scaleFilter},subtitles=${srtFilename}:force_style='${forceStyle}',format=yuv420p`;
+            vfFilter = `${scaleFilter},subtitles=${srtFilename}:force_style='${forceStyle}',format=${outputPixFmt}`;
             displayArgs.push('-stream_loop', '-1', '-i', bgFilename);
             execArgs.push('-stream_loop', '-1', '-i', bgFilename);
           } else {
@@ -3253,7 +3264,7 @@ async function startServer() {
             );
 
             const staticFps = fps === 'auto' ? '5' : fps;
-            vfFilter = `subtitles=${srtFilename}:force_style='${forceStyle}',format=yuv420p`;
+            vfFilter = `subtitles=${srtFilename}:force_style='${forceStyle}',format=${outputPixFmt}`;
             displayArgs.push('-loop', '1', '-framerate', staticFps, '-i', scaledBgFilename);
             execArgs.push('-loop', '1', '-framerate', staticFps, '-i', scaledBgFilename);
           }
@@ -3274,7 +3285,7 @@ async function startServer() {
           commonTail.push(
             ...buildVideoCodecArgs(videoCodec, preset, crf, tune, animatedGif),
             '-pix_fmt',
-            'yuv420p',
+            outputPixFmt,
             '-c:a',
             'aac',
             '-b:a',
@@ -3569,7 +3580,7 @@ export class ErrorOverlay extends HTMLElement {}
 
   const port = Number(process.env.PORT) || 3000;
   const httpServer = app.listen(port, '0.0.0.0', () => {
-    console.log(`VOICEVOX Studio server listening on http://0.0.0.0:${port}`);
+    console.log(`NHMasaazu Studio server listening on http://0.0.0.0:${port}`);
   });
   httpServer.requestTimeout = 0;
   httpServer.timeout = 0;
