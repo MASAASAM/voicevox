@@ -32,6 +32,7 @@ import type {
   ResolvedEndpoints,
   Speaker,
   SpeakerSlot,
+  SpeakerSlotNumber,
   SpeakerStyle,
   SynthesisJob,
   VoiceParams,
@@ -49,8 +50,8 @@ interface SynthesisWorkspaceProps {
   onConnectWithUrl: (url: string) => void;
   speakers: Speaker[];
   speakerSlots: SpeakerSlot[];
-  onSlotSpeakerChange: (slotNumber: 1 | 2 | 3, uuid: string) => void;
-  onSlotStyleChange: (slotNumber: 1 | 2 | 3, styleId: number) => void;
+  onSlotSpeakerChange: (slotNumber: SpeakerSlotNumber, uuid: string) => void;
+  onSlotStyleChange: (slotNumber: SpeakerSlotNumber, styleId: number) => void;
   onRandomizeSpeakers: () => void;
   textInput: string;
   onTextChange: (value: string) => void;
@@ -90,7 +91,7 @@ interface SynthesisWorkspaceProps {
 }
 
 interface ResolvedSlot {
-  slotNumber: 1 | 2 | 3;
+  slotNumber: SpeakerSlotNumber;
   speaker: Speaker;
   style: SpeakerStyle;
 }

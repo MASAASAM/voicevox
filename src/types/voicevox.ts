@@ -58,8 +58,10 @@ export type JobStatus =
   | 'error'
   | 'cancelled';
 
+export type SpeakerSlotNumber = 1 | 2 | 3 | 4;
+
 export interface SpeakerSlot {
-  slotNumber: 1 | 2 | 3;
+  slotNumber: SpeakerSlotNumber;
   speakerUuid: string;
   styleId: number | null;
 }
@@ -67,7 +69,7 @@ export interface SpeakerSlot {
 export interface SynthesisJob {
   id: string;
   lineNumber: number;
-  slotNumber: 1 | 2 | 3;
+  slotNumber: SpeakerSlotNumber;
   isMerged?: boolean;
   mergedLineCount?: number;
   text: string;

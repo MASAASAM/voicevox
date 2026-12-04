@@ -1,13 +1,18 @@
 import { useMemo, useState } from 'react';
 import { Search, Check } from 'lucide-react';
-import type { ConnectionState, Speaker, SpeakerSlot } from '../types/voicevox';
+import type {
+  ConnectionState,
+  Speaker,
+  SpeakerSlot,
+  SpeakerSlotNumber,
+} from '../types/voicevox';
 
 interface SpeakersDirectoryProps {
   speakers: Speaker[];
   connectionState: ConnectionState;
   speakerSlots: SpeakerSlot[];
   onSelectSpeakerStyleForSlot: (
-    slotNumber: 1 | 2 | 3,
+    slotNumber: SpeakerSlotNumber,
     uuid: string,
     styleId: number
   ) => void;
@@ -20,7 +25,7 @@ export function SpeakersDirectory({
   onSelectSpeakerStyleForSlot,
 }: SpeakersDirectoryProps) {
   const [query, setQuery] = useState('');
-  const [targetSlot, setTargetSlot] = useState<1 | 2 | 3>(1);
+  const [targetSlot, setTargetSlot] = useState<SpeakerSlotNumber>(1);
 
   const filteredSpeakers = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -72,7 +77,7 @@ export function SpeakersDirectory({
             aria-label="割り当て先スロット選択"
             className="inline-flex items-center p-1 bg-[#F3F4F6] rounded-lg"
           >
-            {([1, 2, 3] as const).map((num) => (
+            {([1, 2, 3, 4] as const).map((num) => (
               <button
                 key={num}
                 type="button"

@@ -9,6 +9,7 @@ import type {
   ResolvedEndpoints,
   Speaker,
   SpeakerSlot,
+  SpeakerSlotNumber,
   SpeakerStyle,
   SynthesisJob,
   VoiceParams,
@@ -61,7 +62,44 @@ const INITIAL_SPEAKER_SLOTS: SpeakerSlot[] = [
   { slotNumber: 1, speakerUuid: '', styleId: null },
   { slotNumber: 2, speakerUuid: '', styleId: null },
   { slotNumber: 3, speakerUuid: '', styleId: null },
+  { slotNumber: 4, speakerUuid: '', styleId: null },
 ];
+
+function buildPairedDefaultSlots(
+  prioritySpeakers: Speaker[],
+  allSpeakers: Speaker[],
+  preferredStyleByUuid: Map<string, number>
+): SpeakerSlot[] {
+  if (allSpeakers.length === 0) {
+    return INITIAL_SPEAKER_SLOTS.map((slot) => ({ ...slot }));
+  }
+
+  const [firstPicked, secondPicked] = pickRandomSpeakersWithoutDuplicates(
+    prioritySpeakers,
+    allSpeakers,
+    2
+  );
+  const firstSpeaker = firstPicked ?? allSpeakers[0];
+  const secondSpeaker = secondPicked ?? firstSpeaker;
+  const assignmentBySlot: Record<SpeakerSlotNumber, Speaker> = {
+    1: firstSpeaker,
+    2: secondSpeaker,
+    3: firstSpeaker,
+    4: secondSpeaker,
+  };
+
+  return ([1, 2, 3, 4] as const).map((slotNumber) => {
+    const speaker = assignmentBySlot[slotNumber];
+    return {
+      slotNumber,
+      speakerUuid: speaker.speaker_uuid,
+      styleId:
+        preferredStyleByUuid.get(speaker.speaker_uuid) ??
+        speaker.styles[0]?.id ??
+        null,
+    };
+  });
+}
 
 const TAB_LABELS: Record<ActiveTab, string> = {
   synthesis: '音声作成',
@@ -169,7 +207,8 @@ export default function App() {
       prioritySpeakersRef.current = prioritySpeakers;
       preferredStyleByUuidRef.current = preferredStyleByUuid;
 
-      // Initialize all 3 speaker slots randomly without duplicates from priority speakers
+      // Initialize 4 speaker slots by randomly selecting 2 distinct priority speakers:
+      // 1st speaker -> Slot 1 & Slot 3, 2nd speaker -> Slot 2 & Slot 4
       // (preserve valid existing selections on reconnect)
       setSpeakerSlots((prevSlots) => {
         if (speakerList.length === 0) {
@@ -180,28 +219,27 @@ export default function App() {
           }));
         }
 
-        const preservedUuids = new Set<string>();
-        const existingBySlot = prevSlots.map((slot) => {
-          const found = speakerList.find(
-            (s) => s.speaker_uuid === slot.speakerUuid
+        const hasExistingSelection = prevSlots.some((slot) =>
+          speakerList.some((s) => s.speaker_uuid === slot.speakerUuid)
+        );
+        if (!hasExistingSelection) {
+          return buildPairedDefaultSlots(
+            prioritySpeakers,
+            speakerList,
+            preferredStyleByUuid
           );
-          if (found) {
-            preservedUuids.add(found.speaker_uuid);
-          }
-          return found ?? null;
-        });
+        }
 
-        const unassignedCount = existingBySlot.filter((s) => s === null).length;
-        const randomPicks = pickRandomSpeakersWithoutDuplicates(
+        const fallbackSlots = buildPairedDefaultSlots(
           prioritySpeakers,
           speakerList,
-          unassignedCount,
-          preservedUuids
+          preferredStyleByUuid
         );
-        let pickCursor = 0;
 
         return prevSlots.map((slot, index) => {
-          const existingSpeaker = existingBySlot[index];
+          const existingSpeaker = speakerList.find(
+            (s) => s.speaker_uuid === slot.speakerUuid
+          );
           if (existingSpeaker) {
             const styleValid = existingSpeaker.styles.some(
               (st) => st.id === slot.styleId
@@ -217,15 +255,7 @@ export default function App() {
             };
           }
 
-          const pickedSpeaker = randomPicks[pickCursor++] ?? speakerList[0];
-          return {
-            ...slot,
-            speakerUuid: pickedSpeaker.speaker_uuid,
-            styleId:
-              preferredStyleByUuid.get(pickedSpeaker.speaker_uuid) ??
-              pickedSpeaker.styles[0]?.id ??
-              null,
-          };
+          return fallbackSlots[index] ?? slot;
         });
       });
 
@@ -256,7 +286,7 @@ export default function App() {
   }, [initializeEngine]);
 
   const handleSlotSpeakerChange = useCallback(
-    (slotNumber: 1 | 2 | 3, uuid: string) => {
+    (slotNumber: SpeakerSlotNumber, uuid: string) => {
       const found = speakers.find((s) => s.speaker_uuid === uuid);
       setSpeakerSlots((prev) =>
         prev.map((slot) =>
@@ -274,7 +304,7 @@ export default function App() {
   );
 
   const handleSlotStyleChange = useCallback(
-    (slotNumber: 1 | 2 | 3, styleId: number) => {
+    (slotNumber: SpeakerSlotNumber, styleId: number) => {
       setSpeakerSlots((prev) =>
         prev.map((slot) =>
           slot.slotNumber === slotNumber ? { ...slot, styleId } : slot
@@ -286,32 +316,17 @@ export default function App() {
 
   const handleRandomizeSpeakers = useCallback(() => {
     if (speakers.length === 0) return;
-    const picks = pickRandomSpeakersWithoutDuplicates(
-      prioritySpeakersRef.current,
-      speakers,
-      3
-    );
-    const preferredMap = preferredStyleByUuidRef.current;
-    setSpeakerSlots((prev) =>
-      prev.map((slot, index) => {
-        const picked = picks[index];
-        if (!picked) {
-          return { ...slot, speakerUuid: '', styleId: null };
-        }
-        return {
-          ...slot,
-          speakerUuid: picked.speaker_uuid,
-          styleId:
-            preferredMap.get(picked.speaker_uuid) ??
-            picked.styles[0]?.id ??
-            null,
-        };
-      })
+    setSpeakerSlots(
+      buildPairedDefaultSlots(
+        prioritySpeakersRef.current,
+        speakers,
+        preferredStyleByUuidRef.current
+      )
     );
   }, [speakers]);
 
   const handleSelectSpeakerStyleForSlot = useCallback(
-    (slotNumber: 1 | 2 | 3, uuid: string, styleId: number) => {
+    (slotNumber: SpeakerSlotNumber, uuid: string, styleId: number) => {
       setSpeakerSlots((prev) =>
         prev.map((slot) =>
           slot.slotNumber === slotNumber
@@ -426,7 +441,7 @@ export default function App() {
 
   const handleTestPlay = useCallback(async () => {
     const activeSlots: {
-      slotNumber: 1 | 2 | 3;
+      slotNumber: SpeakerSlotNumber;
       speaker: Speaker;
       style: SpeakerStyle;
     }[] = [];
@@ -624,7 +639,7 @@ export default function App() {
 
   const handleSynthesize = useCallback(async () => {
     const activeSlots: {
-      slotNumber: 1 | 2 | 3;
+      slotNumber: SpeakerSlotNumber;
       speaker: Speaker;
       style: SpeakerStyle;
     }[] = [];
@@ -789,7 +804,7 @@ export default function App() {
 
   const handleSynthesizeMerged = useCallback(async () => {
     const activeSlots: {
-      slotNumber: 1 | 2 | 3;
+      slotNumber: SpeakerSlotNumber;
       speaker: Speaker;
       style: SpeakerStyle;
     }[] = [];
