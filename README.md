@@ -1,5 +1,7 @@
 # VV Studio 操作マニュアル
 
+- **デモ URL**: <https://vv-studio.ai.studio/>
+
 ## 1. 概要
 
 VV Studio は、VOICEVOX エンジンによる音声合成、音声ファイルの文字起こし、タイムスタンプ付き字幕（SRT）の作成、FFmpeg を用いた字幕付き MP4 動画の作成までをブラウザ上で一貫して行える統合スタジオツールです。
