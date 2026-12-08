@@ -975,9 +975,30 @@ interface BaseJobSnapshot {
   errorDetails?: ErrorDetails;
 }
 
+interface ExecutedFfmpegStep {
+  label: string;
+  executable: string;
+  args: string[];
+  cwd: string;
+  command: string;
+}
+
+function formatShellArg(token: string): string {
+  if (token.length === 0) return '""';
+  if (/[\s'"`,=;|&()$<>!*?]/.test(token)) {
+    return `"${token.replace(/"/g, '\\"')}"`;
+  }
+  return token;
+}
+
+function formatExecutedCommand(bin: string, args: readonly string[]): string {
+  return [bin, ...args].map(formatShellArg).join(' ');
+}
+
 interface VideoJobSnapshot extends BaseJobSnapshot {
   durationSec?: number | null;
   executedCommand?: string | null;
+  executedCommands?: ExecutedFfmpegStep[];
   appliedMaxChars?: number | null;
 }
 
@@ -2250,45 +2271,47 @@ async function startServer() {
         const forceStyle = `${fontStylePart}FontSize=${fontSize},Alignment=${assAlignment},MarginV=${marginV},MarginL=${marginLR},MarginR=${marginLR},Outline=${outline},Shadow=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000`;
 
         const outputPixFmt = getOutputPixelFormat(videoCodec);
+        const bgInputPath = path.join(workDir, bgFilename);
+        const audioInputPath = path.join(workDir, audioFilename);
+        const outputPath = path.join(workDir, outputFilename);
         const ffmpegArgs: string[] = ['-hide_banner', '-loglevel', 'error'];
         let vfFilter: string;
 
         if (animatedGif) {
           vfFilter = `${scaleFilter},subtitles=${srtFilename}:force_style='${forceStyle}',format=${outputPixFmt}`;
-          ffmpegArgs.push('-stream_loop', '-1', '-i', bgFilename);
+          ffmpegArgs.push('-stream_loop', '-1', '-i', bgInputPath);
         } else {
           // Pre-scale static background image (JPEG/PNG/static GIF) once so FFmpeg does not rescale thousands of frames
           const scaledBgFilename = 'bg_scaled.jpg';
-          await runProcess(
-            ffmpegBin,
-            [
-              '-hide_banner',
-              '-loglevel',
-              'error',
-              '-i',
-              bgFilename,
-              '-vf',
-              `${scaleFilter},format=yuv420p`,
-              '-q:v',
-              '2',
-              '-frames:v',
-              '1',
-              '-y',
-              scaledBgFilename,
-            ],
-            {
-              cwd: workDir,
-              timeoutMs: 30000,
-              signal: abortController.signal,
-            }
-          );
+          const scaledBgPath = path.join(workDir, scaledBgFilename);
+          const bgScaleArgs = [
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-i',
+            bgInputPath,
+            '-vf',
+            `${scaleFilter},format=yuv420p`,
+            '-q:v',
+            '2',
+            '-frames:v',
+            '1',
+            '-y',
+            scaledBgPath,
+          ];
+          ffmpegCommandDisplay = formatExecutedCommand(ffmpegBin, bgScaleArgs);
+          await runProcess(ffmpegBin, bgScaleArgs, {
+            cwd: workDir,
+            timeoutMs: 30000,
+            signal: abortController.signal,
+          });
 
           const staticFps = fps === 'auto' ? '5' : fps;
           vfFilter = `subtitles=${srtFilename}:force_style='${forceStyle}',format=${outputPixFmt}`;
-          ffmpegArgs.push('-loop', '1', '-framerate', staticFps, '-i', scaledBgFilename);
+          ffmpegArgs.push('-loop', '1', '-framerate', staticFps, '-i', scaledBgPath);
         }
 
-        ffmpegArgs.push('-i', audioFilename);
+        ffmpegArgs.push('-i', audioInputPath);
         // Explicitly map background video and input audio (ignores any embedded MP3 album art)
         ffmpegArgs.push('-map', '0:v:0', '-map', '1:a:0');
         ffmpegArgs.push('-vf', vfFilter);
@@ -2313,19 +2336,15 @@ async function startServer() {
         if (audioDuration !== null) {
           ffmpegArgs.push('-t', audioDuration.toFixed(3));
         }
-        ffmpegArgs.push('-shortest', '-y', outputFilename);
+        ffmpegArgs.push('-shortest', '-y', outputPath);
 
-        ffmpegCommandDisplay = `ffmpeg ${ffmpegArgs
-          .map((arg) => (/[\s'":,=]/.test(arg) ? `"${arg}"` : arg))
-          .join(' ')}`;
+        ffmpegCommandDisplay = formatExecutedCommand(ffmpegBin, ffmpegArgs);
 
         await runProcess(ffmpegBin, ffmpegArgs, {
           cwd: workDir,
           timeoutMs: 0,
           signal: abortController.signal,
         });
-
-        const outputPath = path.join(workDir, outputFilename);
         const videoBuffer = await fs.readFile(outputPath);
 
         res.setHeader('Content-Type', 'video/mp4');
@@ -3263,7 +3282,11 @@ async function startServer() {
           const fontStylePart = resolvedFontName ? `FontName=${resolvedFontName},` : '';
           const forceStyle = `${fontStylePart}FontSize=${fontSize},Alignment=${assAlignment},MarginV=${marginV},MarginL=${marginLR},MarginR=${marginLR},Outline=${outline},Shadow=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000`;
 
-          const displayArgs: string[] = ['-hide_banner', '-loglevel', 'error'];
+          const executedCommands: ExecutedFfmpegStep[] = [];
+          const bgInputPath = path.join(workDir, bgFilename);
+          const audioInputPath = path.join(workDir, audioFilename);
+          const outputPath = path.join(workDir, outputFilename);
+
           const execArgs: string[] = [
             '-hide_banner',
             '-loglevel',
@@ -3277,58 +3300,67 @@ async function startServer() {
 
           if (animatedGif) {
             vfFilter = `${scaleFilter},subtitles=${srtFilename}:force_style='${forceStyle}',format=${outputPixFmt}`;
-            displayArgs.push('-stream_loop', '-1', '-i', bgFilename);
-            execArgs.push('-stream_loop', '-1', '-i', bgFilename);
+            execArgs.push('-stream_loop', '-1', '-i', bgInputPath);
           } else {
+            const scaledBgFilename = 'bg_scaled.jpg';
+            const scaledBgPath = path.join(workDir, scaledBgFilename);
+            const bgScaleArgs: string[] = [
+              '-hide_banner',
+              '-loglevel',
+              'error',
+              '-i',
+              bgInputPath,
+              '-vf',
+              `${scaleFilter},format=yuv420p`,
+              '-q:v',
+              '2',
+              '-frames:v',
+              '1',
+              '-y',
+              scaledBgPath,
+            ];
+            const bgScaleCommand = formatExecutedCommand(ffmpegBin, bgScaleArgs);
+            ffmpegCommandDisplay = bgScaleCommand;
+            executedCommands.push({
+              label: '背景画像の最適化',
+              executable: ffmpegBin,
+              args: [...bgScaleArgs],
+              cwd: workDir,
+              command: bgScaleCommand,
+            });
+
             updateVideoJob(job, {
               percent: 14,
               stage: '背景画像を最適化中...',
+              executedCommand: bgScaleCommand,
+              executedCommands: [...executedCommands],
             });
-            const scaledBgFilename = 'bg_scaled.jpg';
-            await runProcess(
-              ffmpegBin,
-              [
-                '-hide_banner',
-                '-loglevel',
-                'error',
-                '-i',
-                bgFilename,
-                '-vf',
-                `${scaleFilter},format=yuv420p`,
-                '-q:v',
-                '2',
-                '-frames:v',
-                '1',
-                '-y',
-                scaledBgFilename,
-              ],
-              {
-                cwd: workDir,
-                timeoutMs: 30000,
-                signal: abortController.signal,
-              }
-            );
+
+            await runProcess(ffmpegBin, bgScaleArgs, {
+              cwd: workDir,
+              timeoutMs: 30000,
+              signal: abortController.signal,
+            });
 
             const staticFps = fps === 'auto' ? '5' : fps;
             vfFilter = `subtitles=${srtFilename}:force_style='${forceStyle}',format=${outputPixFmt}`;
-            displayArgs.push('-loop', '1', '-framerate', staticFps, '-i', scaledBgFilename);
-            execArgs.push('-loop', '1', '-framerate', staticFps, '-i', scaledBgFilename);
+            execArgs.push('-loop', '1', '-framerate', staticFps, '-i', scaledBgPath);
           }
 
-          const commonTail: string[] = [
+          execArgs.push(
             '-i',
-            audioFilename,
+            audioInputPath,
             '-map',
             '0:v:0',
             '-map',
             '1:a:0',
             '-vf',
-            vfFilter,
-          ];
+            vfFilter
+          );
           if (animatedGif && fps !== 'auto') {
-            commonTail.push('-r', fps);
+            execArgs.push('-r', fps);
           }
-          commonTail.push(
+          execArgs.push(
             ...buildVideoCodecArgs(videoCodec, preset, crf, tune, animatedGif),
             '-pix_fmt',
             outputPixFmt,
@@ -3338,21 +3370,21 @@ async function startServer() {
             audioBitrate
           );
           if (faststart) {
-            commonTail.push('-movflags', '+faststart');
+            execArgs.push('-movflags', '+faststart');
           }
           if (audioDuration !== null) {
-            commonTail.push('-t', audioDuration.toFixed(3));
+            execArgs.push('-t', audioDuration.toFixed(3));
           }
-          commonTail.push('-shortest', '-y', outputFilename);
+          execArgs.push('-shortest', '-y', outputPath);
 
-          displayArgs.push(...commonTail);
-          execArgs.push(...commonTail);
-
-          const formatShellToken = (token: string) =>
-            /[\s'":,=]/.test(token) ? `"${token}"` : token;
-          ffmpegCommandDisplay = `${formatShellToken(ffmpegBin)} ${displayArgs
-            .map(formatShellToken)
-            .join(' ')}`;
+          ffmpegCommandDisplay = formatExecutedCommand(ffmpegBin, execArgs);
+          executedCommands.push({
+            label: '動画エンコード',
+            executable: ffmpegBin,
+            args: [...execArgs],
+            cwd: workDir,
+            command: ffmpegCommandDisplay,
+          });
 
           updateVideoJob(job, {
             percent: 16,
@@ -3362,6 +3394,7 @@ async function startServer() {
                 ? `00:00 / ${formatSecCompact(audioDuration)}`
                 : undefined,
             executedCommand: ffmpegCommandDisplay,
+            executedCommands: [...executedCommands],
           });
 
           let progressBuf = '';
@@ -3431,7 +3464,7 @@ async function startServer() {
             },
           });
 
-          job.outputPath = path.join(workDir, outputFilename);
+          job.outputPath = outputPath;
 
           updateVideoJob(job, {
             status: 'completed',
@@ -3440,6 +3473,7 @@ async function startServer() {
             durationSec: audioDuration,
             appliedMaxChars: maxUnitsPerLine,
             executedCommand: ffmpegCommandDisplay || null,
+            executedCommands: [...executedCommands],
           });
         } catch (err) {
           const failedStage = job.snapshot.stage;

@@ -42,6 +42,7 @@ import {
   VideoApiError,
   wrapSrtClient,
   type AudioBitrateOption,
+  type ExecutedFfmpegStep,
   type FfmpegCapabilities,
   type LocalShellTarget,
   type SubtitleAlignment,
@@ -181,6 +182,7 @@ export function VideoCreatorWorkspace({
   const [videoSizeBytes, setVideoSizeBytes] = useState<number>(0);
   const [videoDurationSec, setVideoDurationSec] = useState<number | null>(null);
   const [executedCommand, setExecutedCommand] = useState<string | null>(null);
+  const [executedCommands, setExecutedCommands] = useState<ExecutedFfmpegStep[]>([]);
 
   const audioInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
@@ -477,6 +479,7 @@ export function VideoCreatorWorkspace({
     setErrorMessage(null);
     setErrorDetails(null);
     setExecutedCommand(null);
+    setExecutedCommands([]);
     setCopiedExecutedCmd(false);
 
     try {
@@ -515,6 +518,9 @@ export function VideoCreatorWorkspace({
           if (nextProgress.executedCommand) {
             setExecutedCommand(nextProgress.executedCommand);
           }
+          if (nextProgress.executedCommands && nextProgress.executedCommands.length > 0) {
+            setExecutedCommands(nextProgress.executedCommands);
+          }
         },
         controller.signal
       );
@@ -532,6 +538,9 @@ export function VideoCreatorWorkspace({
       setVideoDurationSec(result.durationSec ?? audioDuration);
       if (result.executedCommand) {
         setExecutedCommand(result.executedCommand);
+      }
+      if (result.executedCommands.length > 0) {
+        setExecutedCommands(result.executedCommands);
       }
 
       triggerBrowserDownload(nextVideoUrl, nextFilename);
@@ -582,9 +591,13 @@ export function VideoCreatorWorkspace({
   };
 
   const handleCopyExecutedCommand = async () => {
-    if (!executedCommand) return;
+    const textToCopy =
+      executedCommands.length > 0
+        ? executedCommands.map((step) => step.command).join('\n')
+        : executedCommand;
+    if (!textToCopy) return;
     try {
-      await copyTextToClipboard(executedCommand);
+      await copyTextToClipboard(textToCopy);
       setCopiedExecutedCmd(true);
       setTimeout(() => setCopiedExecutedCmd(false), 1800);
     } catch {
@@ -1374,8 +1387,8 @@ export function VideoCreatorWorkspace({
                 </div>
               </div>
 
-              {(isCreating || executedCommand) && (
-                <div className="p-4 rounded-xl border border-[#E5E7EB] bg-[#F8F9FA] space-y-2.5">
+              {(isCreating || executedCommand || executedCommands.length > 0) && (
+                <div className="p-4 rounded-xl border border-[#E5E7EB] bg-[#F8F9FA] space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       <Terminal
@@ -1390,7 +1403,7 @@ export function VideoCreatorWorkspace({
                     </div>
                     <button
                       type="button"
-                      disabled={!executedCommand}
+                      disabled={!executedCommand && executedCommands.length === 0}
                       onClick={() => void handleCopyExecutedCommand()}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#374151] bg-white border border-[#D1D5DB] rounded-lg hover:bg-[#F3F4F6] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
                     >
@@ -1411,7 +1424,45 @@ export function VideoCreatorWorkspace({
                     </button>
                   </div>
 
-                  {executedCommand ? (
+                  {executedCommands.length > 0 ? (
+                    <div className="space-y-3">
+                      {executedCommands.map((step, idx) => (
+                        <div key={`${step.label}-${idx}`} className="space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#4B5563]">
+                            <span className="font-medium text-[#111827]">
+                              {executedCommands.length > 1
+                                ? `ステップ ${idx + 1}: ${step.label}`
+                                : step.label}
+                            </span>
+                            <span className="font-mono text-[#6B7280] break-all">
+                              作業ディレクトリ: {step.cwd}
+                            </span>
+                          </div>
+                          <pre className="p-3.5 rounded-lg bg-[#111827] text-[#F9FAFB] text-xs font-mono leading-relaxed overflow-x-auto whitespace-pre-wrap break-all select-all">
+                            {step.command}
+                          </pre>
+                          <details className="text-[11px] text-[#4B5563]">
+                            <summary className="cursor-pointer select-none hover:text-[#111827] font-medium">
+                              実行引数一覧（{step.args.length}個）
+                            </summary>
+                            <div className="mt-1.5 p-2.5 rounded-lg bg-white border border-[#E5E7EB] font-mono text-[11px] text-[#111827] space-y-0.5 overflow-x-auto">
+                              <div className="text-[#6B7280] break-all">
+                                実行ファイル: <span className="text-[#111827]">{step.executable}</span>
+                              </div>
+                              {step.args.map((arg, argIdx) => (
+                                <div key={argIdx} className="flex gap-2 break-all">
+                                  <span className="text-[#9CA3AF] shrink-0 select-none">
+                                    [{argIdx}]
+                                  </span>
+                                  <span>{arg}</span>
+                                </div>
+                              ))}
+                            </div>
+                          </details>
+                        </div>
+                      ))}
+                    </div>
+                  ) : executedCommand ? (
                     <pre className="p-3.5 rounded-lg bg-[#111827] text-[#F9FAFB] text-xs font-mono leading-relaxed overflow-x-auto whitespace-pre-wrap break-all select-all">
                       {executedCommand}
                     </pre>

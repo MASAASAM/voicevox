@@ -75,17 +75,27 @@ export interface CreateVideoParams extends VideoEncodingOptions {
   subtitleFile: File;
 }
 
+export interface ExecutedFfmpegStep {
+  label: string;
+  executable: string;
+  args: string[];
+  cwd: string;
+  command: string;
+}
+
 export interface VideoProgressUpdate {
   percent: number;
   stage: string;
   detail?: string;
   executedCommand?: string | null;
+  executedCommands?: ExecutedFfmpegStep[];
 }
 
 export interface CreateVideoResult {
   blob: Blob;
   durationSec: number | null;
   executedCommand: string | null;
+  executedCommands: ExecutedFfmpegStep[];
   appliedMaxChars: number | null;
 }
 
@@ -284,6 +294,7 @@ interface VideoJobSseEvent {
   errorDetails?: VideoApiErrorDetails;
   durationSec?: number | null;
   executedCommand?: string | null;
+  executedCommands?: ExecutedFfmpegStep[];
   appliedMaxChars?: number | null;
 }
 
@@ -319,21 +330,27 @@ export async function createVideoWithFfmpeg(
 
   let currentPercent = 0;
   let lastExecutedCommand: string | null = null;
+  let lastExecutedCommands: ExecutedFfmpegStep[] = [];
   const emitProgress = (
     percent: number,
     stage: string,
     detail?: string,
-    executedCommand?: string | null
+    executedCommand?: string | null,
+    executedCommands?: ExecutedFfmpegStep[]
   ) => {
     currentPercent = Math.max(currentPercent, Math.min(100, Math.round(percent)));
     if (executedCommand) {
       lastExecutedCommand = executedCommand;
+    }
+    if (executedCommands && executedCommands.length > 0) {
+      lastExecutedCommands = executedCommands;
     }
     onProgress?.({
       percent: currentPercent,
       stage,
       detail,
       executedCommand: lastExecutedCommand,
+      executedCommands: lastExecutedCommands,
     });
   };
 
@@ -419,12 +436,16 @@ export async function createVideoWithFfmpeg(
         if (evt.executedCommand) {
           lastExecutedCommand = evt.executedCommand;
         }
+        if (evt.executedCommands && evt.executedCommands.length > 0) {
+          lastExecutedCommands = evt.executedCommands;
+        }
         if (evt.status === 'running') {
           emitProgress(
             Math.min(98, evt.percent),
             evt.stage,
             evt.detail,
-            evt.executedCommand
+            evt.executedCommand,
+            evt.executedCommands
           );
           return false;
         }
@@ -433,7 +454,8 @@ export async function createVideoWithFfmpeg(
             99,
             'MP4 ファイルをダウンロード中...',
             undefined,
-            evt.executedCommand
+            evt.executedCommand,
+            evt.executedCommands
           );
           completedEvent = evt;
           return true;
@@ -506,8 +528,12 @@ export async function createVideoWithFfmpeg(
       lastExecutedCommand ??
       resultRes.headers.get('X-FFmpeg-Command') ??
       null;
+    const executedCommands =
+      resolvedCompleted.executedCommands && resolvedCompleted.executedCommands.length > 0
+        ? resolvedCompleted.executedCommands
+        : lastExecutedCommands;
 
-    return { blob, durationSec, executedCommand, appliedMaxChars };
+    return { blob, durationSec, executedCommand, executedCommands, appliedMaxChars };
   } finally {
     signal?.removeEventListener('abort', cancelServerJob);
   }
