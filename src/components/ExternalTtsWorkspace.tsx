@@ -48,9 +48,12 @@ import {
   triggerBrowserDownload,
 } from '../services/voicevoxApi';
 import {
+  applyCevioCastPriority,
   DEFAULT_CEVIO_BRIDGE_URL,
   DEFAULT_CEVIO_PARAMS,
+  DEFAULT_CEVIO_STYLE_ID,
   downloadCevioBridgeScript,
+  fetchCevioPriorityConfig,
   fetchCevioSpeakers,
   fetchExternalTtsCapabilities,
   synthesizeCevioSpeech,
@@ -84,7 +87,7 @@ interface ExternalSynthesisJob {
   errorMessage?: string;
 }
 
-const DEFAULT_STYLE_VALUE = '__default__';
+const DEFAULT_STYLE_VALUE = DEFAULT_CEVIO_STYLE_ID;
 
 export function ExternalTtsWorkspace({
   onSendToVideo,
@@ -159,6 +162,12 @@ export function ExternalTtsWorkspace({
   const testAbortRef = useRef<AbortController | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const createdUrlsRef = useRef<Set<string>>(new Set());
+  const selectedSpeakerIdRef = useRef<string>('');
+  const preferredStyleBySpeakerIdRef = useRef<Map<string, string>>(new Map());
+
+  useEffect(() => {
+    selectedSpeakerIdRef.current = selectedSpeakerId;
+  }, [selectedSpeakerId]);
 
   const currentOrigin =
     typeof window !== 'undefined' ? window.location.origin : '';
@@ -194,24 +203,47 @@ export function ExternalTtsWorkspace({
       setConnectionError(null);
 
       try {
-        const res = await fetchCevioSpeakers(effectiveConfig, controller.signal);
+        const [res, priorityConfig] = await Promise.all([
+          fetchCevioSpeakers(effectiveConfig, controller.signal),
+          fetchCevioPriorityConfig(controller.signal),
+        ]);
         if (controller.signal.aborted) return;
 
-        setSpeakers(res.speakers);
+        const { orderedSpeakers, preferredStyleBySpeakerId } =
+          applyCevioCastPriority(res.speakers, priorityConfig);
+
+        setSpeakers(orderedSpeakers);
+        preferredStyleBySpeakerIdRef.current = preferredStyleBySpeakerId;
         setEngineVersion(res.version ?? '');
         setViaProxy(res.viaProxy);
 
-        if (res.speakers.length > 0) {
-          setSelectedSpeakerId((prev) => {
-            const exists = res.speakers.some((s) => s.id === prev);
-            const target = exists
-              ? res.speakers.find((s) => s.id === prev)!
-              : res.speakers[0];
-            return target.id;
+        if (orderedSpeakers.length > 0) {
+          const existing = orderedSpeakers.find(
+            (s) => s.id === selectedSpeakerIdRef.current
+          );
+          const resolvedTarget = existing ?? orderedSpeakers[0];
+          const preservedExistingSpeaker = Boolean(existing);
+          const preferredStyle =
+            preferredStyleBySpeakerId.get(resolvedTarget.id) ??
+            DEFAULT_STYLE_VALUE;
+
+          setSelectedSpeakerId(resolvedTarget.id);
+          setSelectedStyleId((prevStyle) => {
+            if (!preservedExistingSpeaker) {
+              return preferredStyle;
+            }
+            if (
+              prevStyle === DEFAULT_STYLE_VALUE ||
+              resolvedTarget.styles.some((st) => st.id === prevStyle)
+            ) {
+              return prevStyle;
+            }
+            return preferredStyle;
           });
           setShowConnectionPanel(false);
         } else {
           setSelectedSpeakerId('');
+          setSelectedStyleId(DEFAULT_STYLE_VALUE);
           setConnectionError(
             'CeVIO AI には接続できましたが、利用可能な話者（キャスト）が見つかりませんでした。'
           );
@@ -278,7 +310,9 @@ export function ExternalTtsWorkspace({
 
   const handleSpeakerChange = (nextId: string) => {
     setSelectedSpeakerId(nextId);
-    setSelectedStyleId(DEFAULT_STYLE_VALUE);
+    const preferredStyle =
+      preferredStyleBySpeakerIdRef.current.get(nextId) ?? DEFAULT_STYLE_VALUE;
+    setSelectedStyleId(preferredStyle);
   };
 
   const handleResetParams = () => {

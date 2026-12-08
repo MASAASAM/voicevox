@@ -51,10 +51,223 @@ export const DEFAULT_CEVIO_PARAMS: CevioVoiceParams = {
 };
 
 export const DEFAULT_CEVIO_BRIDGE_URL = 'http://127.0.0.1:50031';
+export const DEFAULT_CEVIO_STYLE_ID = '__default__';
 
 export interface ExternalTtsConnectionConfig {
   mode: ExternalTtsConnectionMode;
   bridgeUrl: string;
+}
+
+export interface CevioPriorityCastRule {
+  cast: string;
+  styles?: string[];
+}
+
+export interface CevioPriorityConfig {
+  priorityCasts: CevioPriorityCastRule[];
+  priorityStyles: string[];
+}
+
+function normalizeCevioName(value: string): string {
+  return value.normalize('NFKC').trim().toLowerCase();
+}
+
+function isExplicitDefaultStyleName(value: string): boolean {
+  const norm = normalizeCevioName(value);
+  return (
+    norm === DEFAULT_CEVIO_STYLE_ID ||
+    norm === '標準(既定)' ||
+    norm === '既定' ||
+    norm === 'default'
+  );
+}
+
+function parseStyleRuleList(item: Record<string, unknown>): string[] | undefined {
+  const styles: string[] = [];
+  if (typeof item.style === 'string' && item.style.trim()) {
+    styles.push(item.style.trim());
+  }
+  if (Array.isArray(item.styles)) {
+    for (const s of item.styles) {
+      if (typeof s === 'string' && s.trim()) {
+        styles.push(s.trim());
+      }
+    }
+  }
+  return styles.length > 0 ? styles : undefined;
+}
+
+export async function fetchCevioPriorityConfig(
+  signal?: AbortSignal
+): Promise<CevioPriorityConfig> {
+  try {
+    const res = await fetch('/priority-cevio-casts.json', {
+      cache: 'no-store',
+      signal,
+    });
+    if (!res.ok) {
+      return { priorityCasts: [], priorityStyles: [] };
+    }
+    const data: unknown = await res.json();
+
+    const rawCasts = Array.isArray(data)
+      ? data
+      : data && typeof data === 'object'
+        ? Array.isArray((data as { priorityCasts?: unknown }).priorityCasts)
+          ? (data as { priorityCasts: unknown[] }).priorityCasts
+          : Array.isArray((data as { casts?: unknown }).casts)
+            ? (data as { casts: unknown[] }).casts
+            : Array.isArray((data as { prioritySpeakers?: unknown }).prioritySpeakers)
+              ? (data as { prioritySpeakers: unknown[] }).prioritySpeakers
+              : []
+        : [];
+
+    const priorityCasts: CevioPriorityCastRule[] = [];
+    for (const item of rawCasts) {
+      if (typeof item === 'string' && item.trim()) {
+        priorityCasts.push({ cast: item.trim() });
+      } else if (item && typeof item === 'object') {
+        const obj = item as Record<string, unknown>;
+        const rawName =
+          typeof obj.cast === 'string'
+            ? obj.cast
+            : typeof obj.name === 'string'
+              ? obj.name
+              : '';
+        if (rawName.trim()) {
+          priorityCasts.push({
+            cast: rawName.trim(),
+            styles: parseStyleRuleList(obj),
+          });
+        }
+      }
+    }
+
+    const rawStyles =
+      data && typeof data === 'object'
+        ? Array.isArray((data as { priorityStyles?: unknown }).priorityStyles)
+          ? (data as { priorityStyles: unknown[] }).priorityStyles
+          : Array.isArray((data as { styles?: unknown }).styles)
+            ? (data as { styles: unknown[] }).styles
+            : []
+        : [];
+
+    const priorityStyles = rawStyles
+      .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      .map((s) => s.trim());
+
+    return { priorityCasts, priorityStyles };
+  } catch {
+    return { priorityCasts: [], priorityStyles: [] };
+  }
+}
+
+function orderSpeakerStyles(
+  styles: ExternalSpeakerStyle[],
+  ruleStyles: string[] | undefined,
+  globalPriorityStyles: string[]
+): {
+  orderedStyles: ExternalSpeakerStyle[];
+  preferredStyleId: string | null;
+} {
+  const combinedRules = [...(ruleStyles ?? []), ...globalPriorityStyles];
+  if (combinedRules.length === 0) {
+    return { orderedStyles: styles, preferredStyleId: null };
+  }
+
+  let preferredStyleId: string | null = null;
+  if (ruleStyles && ruleStyles.length > 0 && isExplicitDefaultStyleName(ruleStyles[0])) {
+    preferredStyleId = DEFAULT_CEVIO_STYLE_ID;
+  }
+
+  const remaining = [...styles];
+  const prioritized: ExternalSpeakerStyle[] = [];
+
+  for (const styleRule of combinedRules) {
+    if (isExplicitDefaultStyleName(styleRule)) {
+      if (preferredStyleId === null) {
+        preferredStyleId = DEFAULT_CEVIO_STYLE_ID;
+      }
+      continue;
+    }
+    const targetNorm = normalizeCevioName(styleRule);
+    let idx = remaining.findIndex((st) => st.name.trim() === styleRule);
+    if (idx === -1) {
+      idx = remaining.findIndex((st) => normalizeCevioName(st.name) === targetNorm);
+    }
+    if (idx !== -1) {
+      const [matched] = remaining.splice(idx, 1);
+      prioritized.push(matched);
+      if (preferredStyleId === null) {
+        preferredStyleId = matched.id;
+      }
+    }
+  }
+
+  return {
+    orderedStyles: [...prioritized, ...remaining],
+    preferredStyleId,
+  };
+}
+
+export function applyCevioCastPriority(
+  speakers: ExternalSpeaker[],
+  config: CevioPriorityConfig
+): {
+  orderedSpeakers: ExternalSpeaker[];
+  prioritySpeakers: ExternalSpeaker[];
+  preferredStyleBySpeakerId: Map<string, string>;
+} {
+  const preferredStyleBySpeakerId = new Map<string, string>();
+  const remaining = [...speakers];
+  const prioritized: ExternalSpeaker[] = [];
+
+  for (const rule of config.priorityCasts) {
+    const targetNorm = normalizeCevioName(rule.cast);
+    let matchIndex = remaining.findIndex((s) => s.name.trim() === rule.cast);
+    if (matchIndex === -1) {
+      matchIndex = remaining.findIndex(
+        (s) => normalizeCevioName(s.name) === targetNorm
+      );
+    }
+    if (matchIndex !== -1) {
+      const [matched] = remaining.splice(matchIndex, 1);
+      const { orderedStyles, preferredStyleId } = orderSpeakerStyles(
+        matched.styles,
+        rule.styles,
+        config.priorityStyles
+      );
+      const updatedSpeaker: ExternalSpeaker = {
+        ...matched,
+        styles: orderedStyles,
+      };
+      prioritized.push(updatedSpeaker);
+      if (preferredStyleId !== null) {
+        preferredStyleBySpeakerId.set(updatedSpeaker.id, preferredStyleId);
+      }
+    }
+  }
+
+  const orderedRemaining = remaining.map((sp) => {
+    const { orderedStyles, preferredStyleId } = orderSpeakerStyles(
+      sp.styles,
+      undefined,
+      config.priorityStyles
+    );
+    if (preferredStyleId !== null) {
+      preferredStyleBySpeakerId.set(sp.id, preferredStyleId);
+    }
+    return {
+      ...sp,
+      styles: orderedStyles,
+    };
+  });
+
+  return {
+    orderedSpeakers: [...prioritized, ...orderedRemaining],
+    prioritySpeakers: prioritized,
+    preferredStyleBySpeakerId,
+  };
 }
 
 export async function fetchExternalTtsCapabilities(

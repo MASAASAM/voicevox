@@ -121,6 +121,7 @@ CeVIO AI（`CeVIO.Talk.RemoteService2` COM / .NET API）と連携し、入力テ
 
 #### 話者設定（1 話者のみ）
 - 「話者とスタイルの選択」は **話者 1 名分** のシンプルな構成になっており、選択した 1 名の話者・スタイルで全行の音声を生成します。
+- 初期読み込み時は、優先キャスト・スタイル設定ファイル（`public/priority-cevio-casts.json`）の優先順に従ってキャスト一覧とスタイル一覧を並び替え、最優先の一致キャストと優先スタイルを自動で選択します。
 - 話者ごとの感情成分（Component）をスタイルとして選択でき、音高・話速・抑揚・声質・ボリュームを調整できます。
 
 #### 共通の出力・作成機能
@@ -260,7 +261,8 @@ CeVIO AI（`CeVIO.Talk.RemoteService2` COM / .NET API）と連携し、入力テ
 - **VOICEVOX に接続できない場合**:
   ローカル PC で VOICEVOX が起動しているか確認し、サイドバー下部の「エンジン接続」から URL（標準: `http://127.0.0.1:50021`、外部公開時は `cloudflared` 等の URL）を指定して「再接続・再取得」を押してください。
 - **優先話者のリストを変更したい場合**:
-  `public/priority-speakers.json` の `"prioritySpeakers"` 配列を編集すると、ランダム選出の対象話者を自由に変更できます。
+  - VOICEVOX：`public/priority-speakers.json` の `"prioritySpeakers"` 配列を編集すると、ランダム選出の対象話者を自由に変更できます。
+  - CeVIO AI：`public/priority-cevio-casts.json` の `"priorityCasts"`（キャスト名と優先スタイル）および `"priorityStyles"`（共通の優先スタイル順）を編集すると、優先表示および初期選択されるキャスト・スタイルを変更できます。
 - **長時間の文字起こしや動画エンコードについて**:
   サーバー側の処理タイムアウトは無制限に設定されており、ブラウザとの進捗通信（SSE）が一時的に切断されても自動で再接続して進捗表示を継続します。
 
