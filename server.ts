@@ -6,7 +6,7 @@ import multer from 'multer';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
-import { createReadStream } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
@@ -3688,19 +3688,31 @@ async function startServer() {
     return out;
   }
 
+  function resolveWindowsPowerShellExe(): string {
+    if (process.platform === 'win32' && process.arch === 'ia32' && process.env.PROCESSOR_ARCHITEW6432) {
+      const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+      const sysnativePs = path.join(sysRoot, 'Sysnative', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      if (existsSync(sysnativePs)) {
+        return sysnativePs;
+      }
+    }
+    return 'powershell.exe';
+  }
+
   async function runWindowsPowerShellScript(
     scriptContent: string,
     payload: Record<string, unknown>,
     signal?: AbortSignal
-  ): Promise<{ stdout: string; stderr: string }> {
+  ): Promise<{ jsonText: string; stdout: string; stderr: string }> {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vv-ext-tts-'));
     const scriptPath = path.join(tempDir, 'run.ps1');
     const payloadPath = path.join(tempDir, 'payload.json');
+    const outPath = path.join(tempDir, 'out.json');
     try {
       await fs.writeFile(scriptPath, `\uFEFF${scriptContent}`, 'utf8');
-      await fs.writeFile(payloadPath, JSON.stringify(payload), 'utf8');
-      return await runProcess(
-        'powershell.exe',
+      await fs.writeFile(payloadPath, `\uFEFF${JSON.stringify(payload)}`, 'utf8');
+      const { stdout, stderr } = await runProcess(
+        resolveWindowsPowerShellExe(),
         [
           '-NoProfile',
           '-NonInteractive',
@@ -3711,6 +3723,8 @@ async function startServer() {
           scriptPath,
           '-PayloadPath',
           payloadPath,
+          '-OutPath',
+          outPath,
         ],
         {
           cwd: tempDir,
@@ -3718,6 +3732,15 @@ async function startServer() {
           signal,
         }
       );
+      let jsonText = '';
+      if (existsSync(outPath)) {
+        jsonText = (await fs.readFile(outPath, 'utf8')).replace(/^\uFEFF/, '').trim();
+      }
+      if (!jsonText) {
+        const trimmed = stdout.trim();
+        jsonText = trimmed.split(/\r?\n/).filter(Boolean).pop() ?? '{}';
+      }
+      return { jsonText, stdout, stderr };
     } finally {
       await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
@@ -3834,7 +3857,7 @@ function Load-CevioDotNetAssembly {
 function Open-CevioContext {
   $service = $null
   $talker = $null
-  $isDotNet = $false
+  $mode = "COM"
   $comError = $null
 
   try {
@@ -3869,16 +3892,15 @@ function Open-CevioContext {
     if (-not $loaded) {
       throw "CeVIO AI の COM / .NET インターフェイスを開けませんでした。CeVIO AI がインストールされているか確認してください。(詳細: $comError)"
     }
-    $isDotNet = $true
-    $svcType = [System.Type]::GetType("CeVIO.Talk.RemoteService2.ServiceControl2V40, CeVIO.Talk.RemoteService2")
-    if ($null -eq $svcType) {
-      $svcType = [System.Type]::GetType("CeVIO.Talk.RemoteService2.ServiceControl2, CeVIO.Talk.RemoteService2")
+    $mode = "DotNet"
+    $startCode = 0
+    try {
+      $startCode = [int]([CeVIO.Talk.RemoteService2.ServiceControl2V40]::StartHost($false))
+    } catch {
+      $startCode = [int]([CeVIO.Talk.RemoteService2.ServiceControl2]::StartHost($false))
     }
-    if ($null -ne $svcType) {
-      $startCode = [int]($svcType::StartHost($false))
-      if ($startCode -ne 0) {
-        throw (Format-StartHostError $startCode)
-      }
+    if ($startCode -ne 0) {
+      throw (Format-StartHostError $startCode)
     }
     try {
       $talker = New-Object CeVIO.Talk.RemoteService2.Talker2V40
@@ -3889,8 +3911,12 @@ function Open-CevioContext {
 
   $version = ""
   try {
-    if ($isDotNet) {
-      $version = [string][CeVIO.Talk.RemoteService2.ServiceControl2V40]::HostVersion
+    if ($mode -eq "DotNet") {
+      try {
+        $version = [string][CeVIO.Talk.RemoteService2.ServiceControl2V40]::HostVersion
+      } catch {
+        $version = [string][CeVIO.Talk.RemoteService2.ServiceControl2]::HostVersion
+      }
     } elseif ($null -ne $service) {
       $version = [string]$service.HostVersion
     }
@@ -3900,6 +3926,7 @@ function Open-CevioContext {
     Service = $service
     Talker = $talker
     Version = $version
+    Mode = $mode
   }
 }
 
@@ -3915,7 +3942,7 @@ function Close-CevioContext($CtxObj) {
 
 function Read-CevioArrayItems($ArrayObj) {
   $list = New-Object System.Collections.Generic.List[object]
-  if ($null -eq $ArrayObj) { return $list }
+  if ($null -eq $ArrayObj) { return ,$list }
   if ($ArrayObj -is [System.Array]) {
     foreach ($item in $ArrayObj) { $list.Add($item) }
   } elseif ([System.Runtime.InteropServices.Marshal]::IsComObject($ArrayObj)) {
@@ -3926,7 +3953,13 @@ function Read-CevioArrayItems($ArrayObj) {
   } else {
     foreach ($item in $ArrayObj) { $list.Add($item) }
   }
-  return $list
+  return ,$list
+}
+
+function Write-Utf8JsonFile([string]$Path, $Obj) {
+  $json = $Obj | ConvertTo-Json -Depth 8 -Compress
+  $enc = New-Object System.Text.UTF8Encoding($false)
+  [System.IO.File]::WriteAllText($Path, $json, $enc)
 }
 `;
 
@@ -3951,7 +3984,7 @@ function Read-CevioArrayItems($ArrayObj) {
     }
 
     const psScript = `
-param([string]$PayloadPath)
+param([string]$PayloadPath, [string]$OutPath)
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
 
@@ -3962,50 +3995,64 @@ try {
   $ctxObj = Open-CevioContext
   $talker = $ctxObj.Talker
   $speakers = New-Object System.Collections.Generic.List[object]
+  $castErrors = New-Object System.Collections.Generic.List[string]
   $castList = Read-CevioArrayItems $talker.AvailableCasts
+  $availableNames = New-Object System.Collections.Generic.List[string]
+
   foreach ($castName in $castList) {
     $castStr = [string]$castName
     if ([string]::IsNullOrWhiteSpace($castStr)) { continue }
-    $talker.Cast = $castStr
+    $availableNames.Add($castStr)
     $styles = New-Object System.Collections.Generic.List[object]
-    $compList = Read-CevioArrayItems $talker.Components
-    foreach ($comp in $compList) {
-      $styles.Add(@{
-        id = [string]$comp.Name
-        name = [string]$comp.Name
-        defaultValue = [int]$comp.Value
+    try {
+      $talker.Cast = $castStr
+      $compList = Read-CevioArrayItems $talker.Components
+      foreach ($comp in $compList) {
+        $styles.Add(@{
+          id = [string]$comp.Name
+          name = [string]$comp.Name
+          defaultValue = [int]$comp.Value
+        })
+      }
+      $speakers.Add(@{
+        id = $castStr
+        name = $castStr
+        styles = [object[]]$styles.ToArray()
       })
+    } catch {
+      $castErrMsg = $_.Exception.Message
+      $castErrors.Add("$castStr => $castErrMsg")
     }
-    $speakers.Add(@{
-      id = $castStr
-      name = $castStr
-      styles = $styles
-    })
+  }
+
+  if ($speakers.Count -eq 0 -and $castErrors.Count -gt 0) {
+    $availJoin = [string]::Join(", ", $availableNames)
+    $errJoin = [string]::Join(" / ", $castErrors)
+    throw "利用可能なキャスト ($availJoin) の設定に失敗しました ($($ctxObj.Mode) モード): $errJoin"
   }
 
   $result = @{
     ok = $true
     engine = "cevio"
+    mode = $ctxObj.Mode
     version = $ctxObj.Version
-    speakers = $speakers
+    speakers = [object[]]$speakers.ToArray()
   }
-  Write-Output ($result | ConvertTo-Json -Depth 8 -Compress)
+  Write-Utf8JsonFile $OutPath $result
 } catch {
   $msg = $_.Exception.Message
   if ($_.Exception.InnerException) {
     $msg = "$msg ($($_.Exception.InnerException.Message))"
   }
-  Write-Output (@{ ok = $false; error = $msg } | ConvertTo-Json -Depth 4 -Compress)
+  Write-Utf8JsonFile $OutPath @{ ok = $false; error = $msg }
 } finally {
   Close-CevioContext $ctxObj
 }
 `;
 
     try {
-      const { stdout } = await runWindowsPowerShellScript(psScript, {});
-      const trimmed = stdout.trim();
-      const jsonLine = trimmed.split(/\r?\n/).filter(Boolean).pop() ?? '{}';
-      const parsed = JSON.parse(jsonLine) as {
+      const { jsonText } = await runWindowsPowerShellScript(psScript, {});
+      const parsed = JSON.parse(jsonText) as {
         ok?: boolean;
         error?: string;
         engine?: string;
@@ -4060,7 +4107,7 @@ try {
     const outFiles = chunks.map((_, idx) => path.join(outDir, `chunk_${idx}.wav`));
 
     const psScript = `
-param([string]$PayloadPath)
+param([string]$PayloadPath, [string]$OutPath)
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
 
@@ -4072,7 +4119,17 @@ try {
   $ctxObj = Open-CevioContext
   $talker = $ctxObj.Talker
 
-  $talker.Cast = [string]$cfg.cast
+  $targetCast = [string]$cfg.cast
+  try {
+    $talker.Cast = $targetCast
+  } catch {
+    $availList = Read-CevioArrayItems $talker.AvailableCasts
+    $availNames = New-Object System.Collections.Generic.List[string]
+    foreach ($a in $availList) { $availNames.Add([string]$a) }
+    $availText = [string]::Join(", ", $availNames)
+    throw "キャスト「$targetCast」を設定できませんでした ($($ctxObj.Mode) / 利用可能キャスト: [$availText]): $($_.Exception.Message)"
+  }
+
   $talker.Speed = [uint32]$cfg.speed
   $talker.Tone = [uint32]$cfg.tone
   $talker.ToneScale = [uint32]$cfg.toneScale
@@ -4098,20 +4155,20 @@ try {
       throw "CeVIO AI OutputWaveToFile が false を返しました (chunk $i)。"
     }
   }
-  Write-Output (@{ ok = $true } | ConvertTo-Json -Compress)
+  Write-Utf8JsonFile $OutPath @{ ok = $true }
 } catch {
   $msg = $_.Exception.Message
   if ($_.Exception.InnerException) {
     $msg = "$msg ($($_.Exception.InnerException.Message))"
   }
-  Write-Output (@{ ok = $false; error = $msg } | ConvertTo-Json -Depth 4 -Compress)
+  Write-Utf8JsonFile $OutPath @{ ok = $false; error = $msg }
 } finally {
   Close-CevioContext $ctxObj
 }
 `;
 
     try {
-      const { stdout } = await runWindowsPowerShellScript(psScript, {
+      const { jsonText } = await runWindowsPowerShellScript(psScript, {
         cast,
         styleName,
         styleValue,
@@ -4124,9 +4181,7 @@ try {
         outFiles,
       });
 
-      const trimmed = stdout.trim();
-      const jsonLine = trimmed.split(/\r?\n/).filter(Boolean).pop() ?? '{}';
-      const parsed = JSON.parse(jsonLine) as { ok?: boolean; error?: string };
+      const parsed = JSON.parse(jsonText) as { ok?: boolean; error?: string };
       if (parsed.ok === false) {
         res.status(502).json({
           error: `CeVIO AI での音声合成に失敗しました: ${parsed.error || '不明なエラー'}`,

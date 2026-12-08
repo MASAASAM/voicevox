@@ -376,17 +376,30 @@ function Open-CevioContext {
       throw "CeVIO AI の COM / .NET インターフェイスを開けませんでした。CeVIO AI がインストールされているか確認してください。(詳細: $comError)"
     }
     $isDotNet = $true
-    $startCode = [int][CeVIO.Talk.RemoteService2.ServiceControl2V40]::StartHost($false)
+    $startCode = 0
+    try {
+      $startCode = [int]([CeVIO.Talk.RemoteService2.ServiceControl2V40]::StartHost($false))
+    } catch {
+      $startCode = [int]([CeVIO.Talk.RemoteService2.ServiceControl2]::StartHost($false))
+    }
     if ($startCode -ne 0) {
       throw (Format-StartHostError $startCode)
     }
-    $talker = New-Object CeVIO.Talk.RemoteService2.Talker2V40
+    try {
+      $talker = New-Object CeVIO.Talk.RemoteService2.Talker2V40
+    } catch {
+      $talker = New-Object CeVIO.Talk.RemoteService2.Talker2
+    }
   }
 
   $version = ""
   try {
     if ($isDotNet) {
-      $version = [string][CeVIO.Talk.RemoteService2.ServiceControl2V40]::HostVersion
+      try {
+        $version = [string][CeVIO.Talk.RemoteService2.ServiceControl2V40]::HostVersion
+      } catch {
+        $version = [string][CeVIO.Talk.RemoteService2.ServiceControl2]::HostVersion
+      }
     } elseif ($null -ne $service) {
       $version = [string]$service.HostVersion
     }
@@ -411,7 +424,7 @@ function Close-CevioContext($CtxObj) {
 
 function Read-CevioArrayItems($ArrayObj) {
   $list = New-Object System.Collections.Generic.List[object]
-  if ($null -eq $ArrayObj) { return $list }
+  if ($null -eq $ArrayObj) { return ,$list }
   if ($ArrayObj -is [System.Array]) {
     foreach ($item in $ArrayObj) { $list.Add($item) }
   } elseif ([System.Runtime.InteropServices.Marshal]::IsComObject($ArrayObj)) {
@@ -422,7 +435,7 @@ function Read-CevioArrayItems($ArrayObj) {
   } else {
     foreach ($item in $ArrayObj) { $list.Add($item) }
   }
-  return $list
+  return ,$list
 }
 
 function Write-JsonResponse($Context, [int]$StatusCode, $Object) {
@@ -476,30 +489,38 @@ try {
         try {
           $talker = $objs.Talker
           $speakers = New-Object System.Collections.Generic.List[object]
+          $castErrors = New-Object System.Collections.Generic.List[string]
           $castList = Read-CevioArrayItems $talker.AvailableCasts
           foreach ($castName in $castList) {
             $castStr = [string]$castName
             if ([string]::IsNullOrWhiteSpace($castStr)) { continue }
-            $talker.Cast = $castStr
             $styles = New-Object System.Collections.Generic.List[object]
-            $compList = Read-CevioArrayItems $talker.Components
-            foreach ($comp in $compList) {
-              $styles.Add(@{
-                id = [string]$comp.Name
-                name = [string]$comp.Name
-                defaultValue = [int]$comp.Value
+            try {
+              $talker.Cast = $castStr
+              $compList = Read-CevioArrayItems $talker.Components
+              foreach ($comp in $compList) {
+                $styles.Add(@{
+                  id = [string]$comp.Name
+                  name = [string]$comp.Name
+                  defaultValue = [int]$comp.Value
+                })
+              }
+              $speakers.Add(@{
+                id = $castStr
+                name = $castStr
+                styles = [object[]]$styles.ToArray()
               })
+            } catch {
+              $castErrors.Add("$castStr => $($_.Exception.Message)")
             }
-            $speakers.Add(@{
-              id = $castStr
-              name = $castStr
-              styles = $styles
-            })
+          }
+          if ($speakers.Count -eq 0 -and $castErrors.Count -gt 0) {
+            throw ([string]::Join(" / ", $castErrors))
           }
           Write-JsonResponse $ctx 200 @{
             engine = "cevio"
             version = $objs.Version
-            speakers = $speakers
+            speakers = [object[]]$speakers.ToArray()
           }
         } finally {
           Close-CevioContext $objs
