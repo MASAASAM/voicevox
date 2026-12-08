@@ -414,28 +414,12 @@ function Open-CevioContext {
 
 function Close-CevioContext($CtxObj) {
   if ($null -eq $CtxObj) { return }
-  if ($null -ne $CtxObj.Talker -and [System.Runtime.InteropServices.Marshal]::IsComObject($CtxObj.Talker)) {
-    [System.Runtime.InteropServices.Marshal]::ReleaseComObject($CtxObj.Talker) | Out-Null
+  if ($null -ne $CtxObj.Talker) {
+    try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($CtxObj.Talker.PSObject.BaseObject) | Out-Null } catch {}
   }
-  if ($null -ne $CtxObj.Service -and [System.Runtime.InteropServices.Marshal]::IsComObject($CtxObj.Service)) {
-    [System.Runtime.InteropServices.Marshal]::ReleaseComObject($CtxObj.Service) | Out-Null
+  if ($null -ne $CtxObj.Service) {
+    try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($CtxObj.Service.PSObject.BaseObject) | Out-Null } catch {}
   }
-}
-
-function Read-CevioArrayItems($ArrayObj) {
-  $list = New-Object System.Collections.Generic.List[object]
-  if ($null -eq $ArrayObj) { return ,$list }
-  if ($ArrayObj -is [System.Array]) {
-    foreach ($item in $ArrayObj) { $list.Add($item) }
-  } elseif ([System.Runtime.InteropServices.Marshal]::IsComObject($ArrayObj)) {
-    $len = [int]$ArrayObj.Length
-    for ($i = 0; $i -lt $len; $i++) {
-      $list.Add($ArrayObj.At($i))
-    }
-  } else {
-    foreach ($item in $ArrayObj) { $list.Add($item) }
-  }
-  return ,$list
 }
 
 function Write-JsonResponse($Context, [int]$StatusCode, $Object) {
@@ -490,20 +474,47 @@ try {
           $talker = $objs.Talker
           $speakers = New-Object System.Collections.Generic.List[object]
           $castErrors = New-Object System.Collections.Generic.List[string]
-          $castList = Read-CevioArrayItems $talker.AvailableCasts
-          foreach ($castName in $castList) {
-            $castStr = [string]$castName
-            if ([string]::IsNullOrWhiteSpace($castStr)) { continue }
+          $availableNames = New-Object System.Collections.Generic.List[string]
+          $availableCasts = $talker.AvailableCasts
+          if ($null -ne $availableCasts) {
+            if ($availableCasts -is [System.Array]) {
+              foreach ($c in $availableCasts) {
+                $s = [string]$c
+                if (-not [string]::IsNullOrWhiteSpace($s)) { $availableNames.Add($s) }
+              }
+            } else {
+              $castCount = [int]$availableCasts.Length
+              for ($i = 0; $i -lt $castCount; $i++) {
+                $s = [string]$availableCasts.At($i)
+                if (-not [string]::IsNullOrWhiteSpace($s)) { $availableNames.Add($s) }
+              }
+            }
+          }
+          foreach ($castStr in $availableNames) {
             $styles = New-Object System.Collections.Generic.List[object]
             try {
               $talker.Cast = $castStr
-              $compList = Read-CevioArrayItems $talker.Components
-              foreach ($comp in $compList) {
-                $styles.Add(@{
-                  id = [string]$comp.Name
-                  name = [string]$comp.Name
-                  defaultValue = [int]$comp.Value
-                })
+              $components = $talker.Components
+              if ($null -ne $components) {
+                if ($components -is [System.Array]) {
+                  foreach ($comp in $components) {
+                    $styles.Add(@{
+                      id = [string]$comp.Name
+                      name = [string]$comp.Name
+                      defaultValue = [int]$comp.Value
+                    })
+                  }
+                } else {
+                  $compCount = [int]$components.Length
+                  for ($j = 0; $j -lt $compCount; $j++) {
+                    $comp = $components.At($j)
+                    $styles.Add(@{
+                      id = [string]$comp.Name
+                      name = [string]$comp.Name
+                      defaultValue = [int]$comp.Value
+                    })
+                  }
+                }
               }
               $speakers.Add(@{
                 id = $castStr
@@ -555,12 +566,26 @@ try {
           $styleName = [string]$cfg.styleName
           if (-not [string]::IsNullOrWhiteSpace($styleName) -and $styleName -ne "__default__") {
             $styleVal = if ($null -ne $cfg.styleValue) { [uint32][Math]::Max(0, [Math]::Min(100, [int]$cfg.styleValue)) } else { [uint32]100 }
-            $compList = Read-CevioArrayItems $talker.Components
-            foreach ($comp in $compList) {
-              if ([string]$comp.Name -eq $styleName) {
-                $comp.Value = $styleVal
+            $components = $talker.Components
+            if ($null -ne $components) {
+              if ($components -is [System.Array]) {
+                foreach ($comp in $components) {
+                  if ([string]$comp.Name -eq $styleName) {
+                    $comp.Value = $styleVal
+                  } else {
+                    $comp.Value = [uint32]0
+                  }
+                }
               } else {
-                $comp.Value = [uint32]0
+                $compCount = [int]$components.Length
+                for ($j = 0; $j -lt $compCount; $j++) {
+                  $comp = $components.At($j)
+                  if ([string]$comp.Name -eq $styleName) {
+                    $comp.Value = $styleVal
+                  } else {
+                    $comp.Value = [uint32]0
+                  }
+                }
               }
             }
           }
