@@ -60,7 +60,7 @@ export function Sidebar({
     icon: typeof AudioWaveform;
   }[] = [
     { id: 'synthesis', label: '音声作成', icon: AudioWaveform },
-    { id: 'cevio', label: '音声作成(Cevio AI)', icon: Mic },
+    { id: 'cevio', label: 'Cevio AI', icon: Mic },
     { id: 'transcribe', label: '文字起こし', icon: FileAudio },
     { id: 'pseudoTranscribe', label: '議事文字起こし', icon: FileText },
     { id: 'video', label: '動画作成', icon: Film },

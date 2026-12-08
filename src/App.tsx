@@ -104,7 +104,7 @@ function buildPairedDefaultSlots(
 
 const TAB_LABELS: Record<ActiveTab, string> = {
   synthesis: '音声作成',
-  cevio: '音声作成(Cevio AI)',
+  cevio: 'Cevio AI',
   transcribe: '文字起こし',
   pseudoTranscribe: '議事文字起こし',
   video: '動画作成',

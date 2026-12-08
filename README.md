@@ -43,7 +43,7 @@ cloudflared tunnel --url http://127.0.0.1:50021
 
 - **VOICEVOX エンジン**（音声作成機能を利用する場合）
   - 標準の接続先: `http://127.0.0.1:50021`
-- **CeVIO AI（Windows）**（音声作成(Cevio AI) を利用する場合）
+- **CeVIO AI（Windows）**（Cevio AI メニューを利用する場合）
   - ローカル Windows 上で直接実行する場合は、サーバー側の COM / .NET API 連携で自動接続できます。
   - リモートブラウザ（公開デモ等）から接続する場合は、画面内からダウンロードできるブリッジスクリプト（`cevio-bridge.ps1`）を起動し、`cloudflared` / `ngrok` 等でトンネル接続します。
 - **FFmpeg / FFprobe**（動画作成の直接実行、または Whisper 文字起こしを利用する場合）
@@ -64,7 +64,7 @@ cloudflared tunnel --url http://127.0.0.1:50021
 | メニュー | 内容 |
 | --- | --- |
 | **1. 音声作成** | テキストから VOICEVOX で音声ファイル（MP3 / WAV）を生成 |
-| **2. 音声作成(Cevio AI)** | CeVIO AI の API を用いて単一話者で音声ファイル（MP3 / WAV）を生成 |
+| **2. Cevio AI** | CeVIO AI の API を用いて単一話者で音声ファイル（MP3 / WAV）を生成 |
 | **3. 文字起こし** | 音声ファイル（WAV / MP3）をテキストや SRT 字幕へ変換 |
 | **4. 議事文字起こし** | テキストと再生時間から均等割りの SRT 字幕を疑似作成 |
 | **5. 動画作成** | 音声・背景画像・SRT 字幕を合成して MP4 動画を作成 |
@@ -115,7 +115,7 @@ VOICEVOX エンジンと連携し、入力した複数行のテキストを音�
 
 ---
 
-### 4-1-2. 音声作成(Cevio AI)
+### 4-1-2. Cevio AI
 
 CeVIO AI（`CeVIO.Talk.RemoteService2` COM / .NET API）と連携し、入力テキストから音声ファイル（MP3 / WAV）を作成します。
 
