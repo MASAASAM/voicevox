@@ -3558,6 +3558,689 @@ async function startServer() {
     res.status(204).end();
   });
 
+  // --- CeVIO AI & A.I.VOICE External TTS Integration ---
+
+  const EXTERNAL_TTS_ALLOWED_ENDPOINTS: Record<string, 'GET' | 'POST'> = {
+    '/health': 'GET',
+    '/speakers': 'GET',
+    '/synthesize': 'POST',
+  };
+
+  function clampNum(value: unknown, min: number, max: number, fallback: number): number {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+  }
+
+  function splitTextForCevioServer(text: string, maxChars = 180): string[] {
+    const trimmed = text.trim();
+    if (!trimmed) return [];
+    if (trimmed.length <= maxChars) return [trimmed];
+
+    const chunks: string[] = [];
+    let current = '';
+    const segments = trimmed.split(/(?<=[。！？!?、\n])/);
+    for (const seg of segments) {
+      if (!seg) continue;
+      if ((current + seg).length <= maxChars) {
+        current += seg;
+      } else {
+        if (current.trim()) chunks.push(current.trim());
+        if (seg.length <= maxChars) {
+          current = seg;
+        } else {
+          for (let i = 0; i < seg.length; i += maxChars) {
+            const slice = seg.slice(i, i + maxChars).trim();
+            if (slice) chunks.push(slice);
+          }
+          current = '';
+        }
+      }
+    }
+    if (current.trim()) chunks.push(current.trim());
+    return chunks.length > 0 ? chunks : [trimmed.slice(0, maxChars)];
+  }
+
+  function concatPcmWavBuffers(buffers: Buffer[]): Buffer {
+    if (buffers.length === 1) return buffers[0];
+
+    interface ParsedWav {
+      numChannels: number;
+      sampleRate: number;
+      bitsPerSample: number;
+      pcm: Buffer;
+    }
+
+    const parseOne = (buf: Buffer): ParsedWav | null => {
+      if (buf.length < 44) return null;
+      if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') {
+        return null;
+      }
+      let offset = 12;
+      let audioFormat = 1;
+      let numChannels = 1;
+      let sampleRate = 48000;
+      let bitsPerSample = 16;
+      let pcm: Buffer | null = null;
+
+      while (offset + 8 <= buf.length) {
+        const chunkId = buf.toString('ascii', offset, offset + 4);
+        const chunkSize = buf.readUInt32LE(offset + 4);
+        const dataStart = offset + 8;
+        const dataEnd = Math.min(buf.length, dataStart + chunkSize);
+
+        if (chunkId === 'fmt ' && dataEnd - dataStart >= 16) {
+          audioFormat = buf.readUInt16LE(dataStart);
+          numChannels = buf.readUInt16LE(dataStart + 2);
+          sampleRate = buf.readUInt32LE(dataStart + 4);
+          bitsPerSample = buf.readUInt16LE(dataStart + 14);
+        } else if (chunkId === 'data') {
+          pcm = buf.subarray(dataStart, dataEnd);
+        }
+
+        offset = dataStart + chunkSize + (chunkSize % 2);
+      }
+
+      if (audioFormat !== 1 || !pcm) return null;
+      return { numChannels, sampleRate, bitsPerSample, pcm };
+    };
+
+    const parsed = buffers.map(parseOne);
+    const first = parsed[0];
+    if (
+      !first ||
+      parsed.some(
+        (p) =>
+          !p ||
+          p.numChannels !== first.numChannels ||
+          p.sampleRate !== first.sampleRate ||
+          p.bitsPerSample !== first.bitsPerSample
+      )
+    ) {
+      return buffers[0];
+    }
+
+    const totalPcmBytes = parsed.reduce((sum, p) => sum + (p?.pcm.length ?? 0), 0);
+    const out = Buffer.alloc(44 + totalPcmBytes);
+    const byteRate = first.sampleRate * first.numChannels * (first.bitsPerSample / 8);
+    const blockAlign = first.numChannels * (first.bitsPerSample / 8);
+
+    out.write('RIFF', 0, 'ascii');
+    out.writeUInt32LE(36 + totalPcmBytes, 4);
+    out.write('WAVE', 8, 'ascii');
+    out.write('fmt ', 12, 'ascii');
+    out.writeUInt32LE(16, 16);
+    out.writeUInt16LE(1, 20);
+    out.writeUInt16LE(first.numChannels, 22);
+    out.writeUInt32LE(first.sampleRate, 24);
+    out.writeUInt32LE(byteRate, 28);
+    out.writeUInt16LE(blockAlign, 32);
+    out.writeUInt16LE(first.bitsPerSample, 34);
+    out.write('data', 36, 'ascii');
+    out.writeUInt32LE(totalPcmBytes, 40);
+
+    let cursor = 44;
+    for (const p of parsed) {
+      if (!p) continue;
+      p.pcm.copy(out, cursor);
+      cursor += p.pcm.length;
+    }
+    return out;
+  }
+
+  async function runWindowsPowerShellScript(
+    scriptContent: string,
+    payload: Record<string, unknown>,
+    signal?: AbortSignal
+  ): Promise<{ stdout: string; stderr: string }> {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vv-ext-tts-'));
+    const scriptPath = path.join(tempDir, 'run.ps1');
+    const payloadPath = path.join(tempDir, 'payload.json');
+    try {
+      await fs.writeFile(scriptPath, `\uFEFF${scriptContent}`, 'utf8');
+      await fs.writeFile(payloadPath, JSON.stringify(payload), 'utf8');
+      return await runProcess(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-STA',
+          '-File',
+          scriptPath,
+          '-PayloadPath',
+          payloadPath,
+        ],
+        {
+          cwd: tempDir,
+          timeoutMs: 60000,
+          signal,
+        }
+      );
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  app.get('/api/external-tts/capabilities', (_req: Request, res: Response) => {
+    res.json({
+      platform: process.platform,
+      isWindows: process.platform === 'win32',
+      defaultCevioBridgeUrl: 'http://127.0.0.1:50031',
+      defaultAiVoiceBridgeUrl: 'http://127.0.0.1:50041',
+    });
+  });
+
+  app.post('/api/external-tts-proxy', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as ProxyRequestBody;
+    const rawTarget = typeof body.targetBaseUrl === 'string' ? body.targetBaseUrl : '';
+    const endpointPath = typeof body.endpointPath === 'string' ? body.endpointPath : '';
+    const requestedMethod = typeof body.method === 'string' ? body.method.toUpperCase() : '';
+
+    const expectedMethod = EXTERNAL_TTS_ALLOWED_ENDPOINTS[endpointPath];
+    if (!expectedMethod) {
+      res.status(400).json({ error: `許可されていないエンドポイントです: ${endpointPath}` });
+      return;
+    }
+
+    if (requestedMethod !== expectedMethod) {
+      res.status(405).json({ error: `許可されていない HTTP メソッドです: ${requestedMethod}` });
+      return;
+    }
+
+    let validatedBase: URL;
+    try {
+      validatedBase = await validateTunnelBaseUrl(rawTarget);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '接続先 URL が不正です。';
+      res.status(400).json({ error: message });
+      return;
+    }
+
+    const upstreamUrl = new URL(endpointPath, validatedBase.origin);
+    const headers: Record<string, string> = {
+      'ngrok-skip-browser-warning': 'true',
+      'Bypass-Tunnel-Reminder': 'true',
+      Accept: endpointPath === '/synthesize' ? 'audio/wav, application/json' : 'application/json',
+    };
+
+    let fetchBody: string | undefined;
+    if (expectedMethod === 'POST') {
+      if (!body.payload || typeof body.payload !== 'object') {
+        res.status(400).json({ error: 'リクエストボディが指定されていません。' });
+        return;
+      }
+      headers['Content-Type'] = 'application/json';
+      fetchBody = JSON.stringify(body.payload);
+    }
+
+    try {
+      const upstreamRes = await fetch(upstreamUrl.toString(), {
+        method: expectedMethod,
+        headers,
+        body: fetchBody,
+        redirect: 'error',
+        signal: AbortSignal.timeout(60000),
+      });
+
+      const contentType = upstreamRes.headers.get('content-type') || 'application/octet-stream';
+      const arrayBuffer = await upstreamRes.arrayBuffer();
+      res.status(upstreamRes.status);
+      res.setHeader('Content-Type', contentType);
+      res.send(Buffer.from(arrayBuffer));
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? `トンネル先 (${validatedBase.origin}) への接続に失敗しました: ${err.message}`
+          : 'トンネル先への接続に失敗しました。';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.get('/api/cevio/local/speakers', async (_req: Request, res: Response) => {
+    if (process.platform !== 'win32') {
+      res.status(400).json({
+        error:
+          'CeVIO AI の直接 COM 実行は Windows 環境のみ対応しています。クラウド環境または Linux/macOS からは、Windows 側で cevio-bridge.ps1 を起動し、ブリッジ URL / トンネル URL 経由で接続してください。',
+      });
+      return;
+    }
+
+    const psScript = `
+param([string]$PayloadPath)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+
+$service = $null
+$talker = $null
+try {
+  try {
+    $service = New-Object -ComObject "CeVIO.Talk.RemoteService2.ServiceControl2V40"
+  } catch {
+    $service = New-Object -ComObject "CeVIO.Talk.RemoteService2.ServiceControl2"
+  }
+  $service.StartHost($false) | Out-Null
+
+  try {
+    $talker = New-Object -ComObject "CeVIO.Talk.RemoteService2.Talker2V40"
+  } catch {
+    $talker = New-Object -ComObject "CeVIO.Talk.RemoteService2.Talker2"
+  }
+
+  $version = ""
+  try { $version = [string]$service.HostVersion } catch {}
+
+  $speakers = @()
+  foreach ($castName in $talker.AvailableCasts) {
+    $castStr = [string]$castName
+    $talker.Cast = $castStr
+    $styles = @()
+    foreach ($comp in $talker.Components) {
+      $styles += @{
+        id = [string]$comp.Name
+        name = [string]$comp.Name
+        defaultValue = [int]$comp.Value
+      }
+    }
+    $speakers += @{
+      id = $castStr
+      name = $castStr
+      styles = $styles
+    }
+  }
+
+  $result = @{
+    engine = "cevio"
+    version = $version
+    speakers = $speakers
+  }
+  Write-Output ($result | ConvertTo-Json -Depth 6 -Compress)
+} finally {
+  if ($talker -ne $null) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($talker) | Out-Null }
+  if ($service -ne $null) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($service) | Out-Null }
+}
+`;
+
+    try {
+      const { stdout } = await runWindowsPowerShellScript(psScript, {});
+      const trimmed = stdout.trim();
+      const jsonLine = trimmed.split(/\r?\n/).filter(Boolean).pop() ?? '{}';
+      const parsed = JSON.parse(jsonLine) as Record<string, unknown>;
+      res.json(parsed);
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? `CeVIO AI の話者取得に失敗しました: ${err.message}`
+          : 'CeVIO AI の話者取得に失敗しました。';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/cevio/local/synthesize', async (req: Request, res: Response) => {
+    if (process.platform !== 'win32') {
+      res.status(400).json({
+        error:
+          'CeVIO AI の直接 COM 実行は Windows 環境のみ対応しています。ブリッジ URL / トンネル URL 経由で接続してください。',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const text = typeof body.text === 'string' ? body.text.trim() : '';
+    const cast = typeof body.cast === 'string' ? body.cast.trim() : '';
+    if (!text) {
+      res.status(400).json({ error: '読み上げるテキストが指定されていません。' });
+      return;
+    }
+    if (!cast) {
+      res.status(400).json({ error: '話者（キャスト）が指定されていません。' });
+      return;
+    }
+
+    const styleName = typeof body.styleName === 'string' ? body.styleName.trim() : '';
+    const styleValue = Math.round(clampNum(body.styleValue, 0, 100, 100));
+    const speed = Math.round(clampNum(body.speed, 0, 100, 50));
+    const tone = Math.round(clampNum(body.tone, 0, 100, 50));
+    const toneScale = Math.round(clampNum(body.toneScale, 0, 100, 50));
+    const alpha = Math.round(clampNum(body.alpha, 0, 100, 50));
+    const volume = Math.round(clampNum(body.volume, 0, 100, 50));
+    const chunks = splitTextForCevioServer(text, 180);
+
+    const outDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vv-cevio-wav-'));
+    const outFiles = chunks.map((_, idx) => path.join(outDir, `chunk_${idx}.wav`));
+
+    const psScript = `
+param([string]$PayloadPath)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+
+$cfg = Get-Content -Path $PayloadPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$service = $null
+$talker = $null
+try {
+  try {
+    $service = New-Object -ComObject "CeVIO.Talk.RemoteService2.ServiceControl2V40"
+  } catch {
+    $service = New-Object -ComObject "CeVIO.Talk.RemoteService2.ServiceControl2"
+  }
+  $service.StartHost($false) | Out-Null
+
+  try {
+    $talker = New-Object -ComObject "CeVIO.Talk.RemoteService2.Talker2V40"
+  } catch {
+    $talker = New-Object -ComObject "CeVIO.Talk.RemoteService2.Talker2"
+  }
+
+  $talker.Cast = [string]$cfg.cast
+  $talker.Speed = [uint32]$cfg.speed
+  $talker.Tone = [uint32]$cfg.tone
+  $talker.ToneScale = [uint32]$cfg.toneScale
+  $talker.Alpha = [uint32]$cfg.alpha
+  $talker.Volume = [uint32]$cfg.volume
+
+  if ($cfg.styleName -and $cfg.styleName -ne "__default__") {
+    foreach ($comp in $talker.Components) {
+      if ([string]$comp.Name -eq [string]$cfg.styleName) {
+        $comp.Value = [uint32]$cfg.styleValue
+      } else {
+        $comp.Value = [uint32]0
+      }
+    }
+  }
+
+  for ($i = 0; $i -lt $cfg.chunks.Count; $i++) {
+    $chunkText = [string]$cfg.chunks[$i]
+    $outFile = [string]$cfg.outFiles[$i]
+    $ok = $talker.OutputWaveToFile($chunkText, $outFile)
+    if (-not $ok) {
+      throw "CeVIO AI OutputWaveToFile failed for chunk $i"
+    }
+  }
+  Write-Output "OK"
+} finally {
+  if ($talker -ne $null) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($talker) | Out-Null }
+  if ($service -ne $null) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($service) | Out-Null }
+}
+`;
+
+    try {
+      await runWindowsPowerShellScript(psScript, {
+        cast,
+        styleName,
+        styleValue,
+        speed,
+        tone,
+        toneScale,
+        alpha,
+        volume,
+        chunks,
+        outFiles,
+      });
+
+      const wavBuffers = await Promise.all(outFiles.map((f) => fs.readFile(f)));
+      const merged = concatPcmWavBuffers(wavBuffers);
+      res.setHeader('Content-Type', 'audio/wav');
+      res.setHeader('Content-Length', String(merged.length));
+      res.send(merged);
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? `CeVIO AI での音声合成に失敗しました: ${err.message}`
+          : 'CeVIO AI での音声合成に失敗しました。';
+      res.status(502).json({ error: message });
+    } finally {
+      await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  app.get('/api/aivoice/local/speakers', async (req: Request, res: Response) => {
+    if (process.platform !== 'win32') {
+      res.status(400).json({
+        error:
+          'A.I.VOICE の直接 API 実行は Windows 環境のみ対応しています。クラウド環境または Linux/macOS からは、Windows 側で aivoice-bridge.ps1 を起動し、ブリッジ URL / トンネル URL 経由で接続してください。',
+      });
+      return;
+    }
+
+    const dllPath =
+      typeof req.query.dllPath === 'string' ? req.query.dllPath.trim() : '';
+
+    const psScript = `
+param([string]$PayloadPath)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+
+$cfg = Get-Content -Path $PayloadPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$candidates = @()
+if ($cfg.dllPath) { $candidates += [string]$cfg.dllPath }
+if ($env:ProgramW6432) { $candidates += (Join-Path $env:ProgramW6432 "AI\\AIVoice\\AIVoiceEditor\\AI.Talk.Editor.Api.dll") }
+if ($env:ProgramFiles) { $candidates += (Join-Path $env:ProgramFiles "AI\\AIVoice\\AIVoiceEditor\\AI.Talk.Editor.Api.dll") }
+$candidates += "C:\\Program Files\\AI\\AIVoice\\AIVoiceEditor\\AI.Talk.Editor.Api.dll"
+
+$resolvedDll = $null
+foreach ($c in $candidates) {
+  if ($c -and (Test-Path -LiteralPath $c)) {
+    $resolvedDll = $c
+    break
+  }
+}
+if (-not $resolvedDll) {
+  throw "AI.Talk.Editor.Api.dll が見つかりません。A.I.VOICE Editor のインストール先を確認してください。"
+}
+
+Add-Type -Path $resolvedDll
+$tts = [AI.Talk.Editor.Api.TtsControl]::new()
+$hosts = $tts.GetAvailableHostNames()
+if ($hosts.Length -eq 0) {
+  throw "利用可能な A.I.VOICE ホストが見つかりません。"
+}
+$tts.Initialize($hosts[0])
+if ($tts.Status -eq [AI.Talk.Editor.Api.HostStatus]::NotRunning) {
+  $tts.StartHost()
+}
+$tts.Connect()
+try {
+  $speakers = @()
+  foreach ($presetName in $tts.VoicePresetNames) {
+    $presetStr = [string]$presetName
+    $styles = @()
+    $presetDefaults = $null
+    try {
+      $presetRaw = $tts.GetVoicePreset($presetStr)
+      if ($presetRaw) {
+        $presetObj = $presetRaw | ConvertFrom-Json
+        if ($presetObj.Styles) {
+          foreach ($st in $presetObj.Styles) {
+            $styles += @{
+              id = [string]$st.Name
+              name = [string]$st.Name
+              defaultValue = [double]$st.Value
+            }
+          }
+        }
+        $presetDefaults = @{
+          volume = [double]$presetObj.Volume
+          speed = [double]$presetObj.Speed
+          pitch = [double]$presetObj.Pitch
+          pitchRange = [double]$presetObj.PitchRange
+          middlePause = [int]$presetObj.MiddlePause
+          longPause = [int]$presetObj.LongPause
+        }
+      }
+    } catch {}
+    $speakers += @{
+      id = $presetStr
+      name = $presetStr
+      styles = $styles
+      presetDefaults = $presetDefaults
+    }
+  }
+
+  $result = @{
+    engine = "aivoice"
+    version = [string]$tts.Version
+    hostName = [string]$hosts[0]
+    speakers = $speakers
+  }
+  Write-Output ($result | ConvertTo-Json -Depth 8 -Compress)
+} finally {
+  $tts.Disconnect()
+}
+`;
+
+    try {
+      const { stdout } = await runWindowsPowerShellScript(psScript, { dllPath });
+      const trimmed = stdout.trim();
+      const jsonLine = trimmed.split(/\r?\n/).filter(Boolean).pop() ?? '{}';
+      const parsed = JSON.parse(jsonLine) as Record<string, unknown>;
+      res.json(parsed);
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? `A.I.VOICE の話者取得に失敗しました: ${err.message}`
+          : 'A.I.VOICE の話者取得に失敗しました。';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/aivoice/local/synthesize', async (req: Request, res: Response) => {
+    if (process.platform !== 'win32') {
+      res.status(400).json({
+        error:
+          'A.I.VOICE の直接 API 実行は Windows 環境のみ対応しています。ブリッジ URL / トンネル URL 経由で接続してください。',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const text = typeof body.text === 'string' ? body.text.trim() : '';
+    const presetName = typeof body.presetName === 'string' ? body.presetName.trim() : '';
+    if (!text) {
+      res.status(400).json({ error: '読み上げるテキストが指定されていません。' });
+      return;
+    }
+    if (!presetName) {
+      res.status(400).json({ error: 'ボイスプリセット（話者）が指定されていません。' });
+      return;
+    }
+
+    const dllPath = typeof body.dllPath === 'string' ? body.dllPath.trim() : '';
+    const styleName = typeof body.styleName === 'string' ? body.styleName.trim() : '';
+    const styleValue = clampNum(body.styleValue, 0, 1, 1);
+    const speed = clampNum(body.speed, 0.5, 4.0, 1.0);
+    const pitch = clampNum(body.pitch, 0.5, 2.0, 1.0);
+    const pitchRange = clampNum(body.pitchRange, 0.0, 2.0, 1.0);
+    const volume = clampNum(body.volume, 0.0, 5.0, 1.0);
+    const middlePause = Math.round(clampNum(body.middlePause, 80, 500, 150));
+    const longPause = Math.round(clampNum(body.longPause, 100, 2000, 370));
+    const applyParams = Boolean(body.applyParams);
+
+    const outDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vv-aivoice-wav-'));
+    const outFile = path.join(outDir, 'output.wav');
+
+    const psScript = `
+param([string]$PayloadPath)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+
+$cfg = Get-Content -Path $PayloadPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$candidates = @()
+if ($cfg.dllPath) { $candidates += [string]$cfg.dllPath }
+if ($env:ProgramW6432) { $candidates += (Join-Path $env:ProgramW6432 "AI\\AIVoice\\AIVoiceEditor\\AI.Talk.Editor.Api.dll") }
+if ($env:ProgramFiles) { $candidates += (Join-Path $env:ProgramFiles "AI\\AIVoice\\AIVoiceEditor\\AI.Talk.Editor.Api.dll") }
+$candidates += "C:\\Program Files\\AI\\AIVoice\\AIVoiceEditor\\AI.Talk.Editor.Api.dll"
+
+$resolvedDll = $null
+foreach ($c in $candidates) {
+  if ($c -and (Test-Path -LiteralPath $c)) {
+    $resolvedDll = $c
+    break
+  }
+}
+if (-not $resolvedDll) {
+  throw "AI.Talk.Editor.Api.dll が見つかりません。"
+}
+
+Add-Type -Path $resolvedDll
+$tts = [AI.Talk.Editor.Api.TtsControl]::new()
+$hosts = $tts.GetAvailableHostNames()
+if ($hosts.Length -eq 0) {
+  throw "利用可能な A.I.VOICE ホストが見つかりません。"
+}
+$tts.Initialize($hosts[0])
+if ($tts.Status -eq [AI.Talk.Editor.Api.HostStatus]::NotRunning) {
+  $tts.StartHost()
+}
+$tts.Connect()
+try {
+  $tts.CurrentVoicePresetName = [string]$cfg.presetName
+
+  if ($cfg.applyParams) {
+    $presetRaw = $tts.GetVoicePreset([string]$cfg.presetName)
+    if ($presetRaw) {
+      $presetObj = $presetRaw | ConvertFrom-Json
+      $presetObj.Speed = [double]$cfg.speed
+      $presetObj.Pitch = [double]$cfg.pitch
+      $presetObj.PitchRange = [double]$cfg.pitchRange
+      $presetObj.Volume = [double]$cfg.volume
+      $presetObj.MiddlePause = [int]$cfg.middlePause
+      $presetObj.LongPause = [int]$cfg.longPause
+
+      if ($cfg.styleName -and $cfg.styleName -ne "__default__" -and $presetObj.Styles) {
+        foreach ($st in $presetObj.Styles) {
+          if ([string]$st.Name -eq [string]$cfg.styleName) {
+            $st.Value = [double]$cfg.styleValue
+          } else {
+            $st.Value = [double]0.0
+          }
+        }
+      }
+      $updatedJson = $presetObj | ConvertTo-Json -Depth 8 -Compress
+      $tts.SetVoicePreset($updatedJson)
+    }
+  }
+
+  $tts.Text = [string]$cfg.text
+  $tts.SaveAudioToFile([string]$cfg.outFile)
+  Write-Output "OK"
+} finally {
+  $tts.Disconnect()
+}
+`;
+
+    try {
+      await runWindowsPowerShellScript(psScript, {
+        dllPath,
+        presetName,
+        styleName,
+        styleValue,
+        speed,
+        pitch,
+        pitchRange,
+        volume,
+        middlePause,
+        longPause,
+        applyParams,
+        text,
+        outFile,
+      });
+
+      const wavBuf = await fs.readFile(outFile);
+      res.setHeader('Content-Type', 'audio/wav');
+      res.setHeader('Content-Length', String(wavBuf.length));
+      res.send(wavBuf);
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? `A.I.VOICE での音声合成に失敗しました: ${err.message}`
+          : 'A.I.VOICE での音声合成に失敗しました。';
+      res.status(502).json({ error: message });
+    } finally {
+      await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
