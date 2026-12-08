@@ -45,31 +45,23 @@ import {
   convertWavBlobToMp3,
   getWavBlobDurationSeconds,
   mergeWavBlobs,
-  sanitizeFilenameSegment,
   triggerBrowserDownload,
 } from '../services/voicevoxApi';
 import {
-  DEFAULT_AIVOICE_BRIDGE_URL,
-  DEFAULT_AIVOICE_DLL_PATH,
-  DEFAULT_AIVOICE_PARAMS,
   DEFAULT_CEVIO_BRIDGE_URL,
   DEFAULT_CEVIO_PARAMS,
-  downloadExternalBridgeScript,
-  fetchExternalSpeakers,
+  downloadCevioBridgeScript,
+  fetchCevioSpeakers,
   fetchExternalTtsCapabilities,
-  synthesizeAiVoiceSpeech,
   synthesizeCevioSpeech,
-  type AiVoiceParams,
   type CevioVoiceParams,
   type ExternalSpeaker,
   type ExternalTtsConnectionConfig,
   type ExternalTtsConnectionMode,
-  type ExternalTtsEngine,
 } from '../services/externalTtsApi';
 import { ProgressPanel } from './ProgressPanel';
 
 interface ExternalTtsWorkspaceProps {
-  engine: ExternalTtsEngine;
   onSendToVideo?: (payload: { audioFile: File | null; srtFile: File }) => void;
 }
 
@@ -95,16 +87,10 @@ interface ExternalSynthesisJob {
 const DEFAULT_STYLE_VALUE = '__default__';
 
 export function ExternalTtsWorkspace({
-  engine,
   onSendToVideo,
 }: ExternalTtsWorkspaceProps) {
-  const isCevio = engine === 'cevio';
-  const engineLabel = isCevio ? 'CeVIO AI' : 'A.I.VOICE';
-  const defaultBridgeUrl = isCevio
-    ? DEFAULT_CEVIO_BRIDGE_URL
-    : DEFAULT_AIVOICE_BRIDGE_URL;
-  const bridgePort = isCevio ? '50031' : '50041';
-  const bridgeFilename = isCevio ? 'cevio-bridge.ps1' : 'aivoice-bridge.ps1';
+  const bridgePort = '50031';
+  const bridgeFilename = 'cevio-bridge.ps1';
   const bridgeRunCmd = `powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\\${bridgeFilename}`;
   const cloudflaredCmd = `cloudflared tunnel --url http://127.0.0.1:${bridgePort}`;
   const ngrokCmd = `ngrok http ${bridgePort}`;
@@ -112,9 +98,8 @@ export function ExternalTtsWorkspace({
   const [isWindowsHost, setIsWindowsHost] = useState<boolean>(false);
   const [connectionMode, setConnectionMode] =
     useState<ExternalTtsConnectionMode>('bridge');
-  const [bridgeUrl, setBridgeUrl] = useState<string>(defaultBridgeUrl);
+  const [bridgeUrl, setBridgeUrl] = useState<string>(DEFAULT_CEVIO_BRIDGE_URL);
   const [tunnelUrlInput, setTunnelUrlInput] = useState<string>('');
-  const [dllPath, setDllPath] = useState<string>(DEFAULT_AIVOICE_DLL_PATH);
   const [connectMethod, setConnectMethod] = useState<'tunnel' | 'bridge'>('tunnel');
   const [showConnectionPanel, setShowConnectionPanel] = useState<boolean>(true);
 
@@ -123,7 +108,7 @@ export function ExternalTtsWorkspace({
   const [engineVersion, setEngineVersion] = useState<string>('');
   const [viaProxy, setViaProxy] = useState<boolean>(false);
 
-  // Single speaker + style selection (1 speaker only as requested)
+  // Single speaker + style selection (1 speaker only)
   const [speakers, setSpeakers] = useState<ExternalSpeaker[]>([]);
   const [selectedSpeakerId, setSelectedSpeakerId] = useState<string>('');
   const [selectedStyleId, setSelectedStyleId] =
@@ -140,14 +125,10 @@ export function ExternalTtsWorkspace({
   const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Engine-specific voice parameters
+  // CeVIO AI voice parameters
   const [showParams, setShowParams] = useState<boolean>(false);
   const [cevioParams, setCevioParams] =
     useState<CevioVoiceParams>(DEFAULT_CEVIO_PARAMS);
-  const [aiVoiceParams, setAiVoiceParams] =
-    useState<AiVoiceParams>(DEFAULT_AIVOICE_PARAMS);
-  const [aiVoiceParamsModified, setAiVoiceParamsModified] =
-    useState<boolean>(false);
 
   // Generation & test playback states
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
@@ -204,19 +185,16 @@ export function ExternalTtsWorkspace({
 
       const effectiveConfig: ExternalTtsConnectionConfig = {
         mode: overrideConfig?.mode ?? connectionMode,
-        bridgeUrl: (overrideConfig?.bridgeUrl ?? bridgeUrl).trim() || defaultBridgeUrl,
-        dllPath: overrideConfig?.dllPath ?? dllPath,
+        bridgeUrl:
+          (overrideConfig?.bridgeUrl ?? bridgeUrl).trim() ||
+          DEFAULT_CEVIO_BRIDGE_URL,
       };
 
       setConnectionState('connecting');
       setConnectionError(null);
 
       try {
-        const res = await fetchExternalSpeakers(
-          engine,
-          effectiveConfig,
-          controller.signal
-        );
+        const res = await fetchCevioSpeakers(effectiveConfig, controller.signal);
         if (controller.signal.aborted) return;
 
         setSpeakers(res.speakers);
@@ -229,25 +207,13 @@ export function ExternalTtsWorkspace({
             const target = exists
               ? res.speakers.find((s) => s.id === prev)!
               : res.speakers[0];
-            if (!exists && !isCevio && target.presetDefaults) {
-              setAiVoiceParams({
-                speed: target.presetDefaults.speed ?? 1.0,
-                pitch: target.presetDefaults.pitch ?? 1.0,
-                pitchRange: target.presetDefaults.pitchRange ?? 1.0,
-                volume: target.presetDefaults.volume ?? 1.0,
-                middlePause: target.presetDefaults.middlePause ?? 150,
-                longPause: target.presetDefaults.longPause ?? 370,
-                styleValue: 1.0,
-              });
-              setAiVoiceParamsModified(false);
-            }
             return target.id;
           });
           setShowConnectionPanel(false);
         } else {
           setSelectedSpeakerId('');
           setConnectionError(
-            `${engineLabel} には接続できましたが、利用可能な話者が見つかりませんでした。`
+            'CeVIO AI には接続できましたが、利用可能な話者（キャスト）が見つかりませんでした。'
           );
         }
         setConnectionState('connected');
@@ -256,13 +222,13 @@ export function ExternalTtsWorkspace({
         const message =
           err instanceof Error
             ? err.message
-            : `${engineLabel} への接続に失敗しました。`;
+            : 'CeVIO AI への接続に失敗しました。';
         setConnectionError(message);
         setConnectionState('error');
         setShowConnectionPanel(true);
       }
     },
-    [bridgeUrl, connectionMode, defaultBridgeUrl, dllPath, engine, engineLabel, isCevio]
+    [bridgeUrl, connectionMode]
   );
 
   // Detect host platform on mount; auto-connect if server is running locally on Windows
@@ -304,70 +270,31 @@ export function ExternalTtsWorkspace({
 
   const resolvedStyleLabel = useMemo(() => {
     if (selectedStyleId === DEFAULT_STYLE_VALUE) {
-      return isCevio ? '標準（既定）' : '標準（プリセット既定）';
+      return '標準（既定）';
     }
     const found = availableStyles.find((st) => st.id === selectedStyleId);
     return found?.name ?? '標準';
-  }, [availableStyles, isCevio, selectedStyleId]);
+  }, [availableStyles, selectedStyleId]);
 
   const handleSpeakerChange = (nextId: string) => {
     setSelectedSpeakerId(nextId);
     setSelectedStyleId(DEFAULT_STYLE_VALUE);
-    if (!isCevio) {
-      const nextSpeaker = speakers.find((s) => s.id === nextId);
-      if (nextSpeaker?.presetDefaults) {
-        setAiVoiceParams({
-          speed: nextSpeaker.presetDefaults.speed ?? 1.0,
-          pitch: nextSpeaker.presetDefaults.pitch ?? 1.0,
-          pitchRange: nextSpeaker.presetDefaults.pitchRange ?? 1.0,
-          volume: nextSpeaker.presetDefaults.volume ?? 1.0,
-          middlePause: nextSpeaker.presetDefaults.middlePause ?? 150,
-          longPause: nextSpeaker.presetDefaults.longPause ?? 370,
-          styleValue: 1.0,
-        });
-        setAiVoiceParamsModified(false);
-      }
-    }
-  };
-
-  const handleStyleChange = (nextStyleId: string) => {
-    setSelectedStyleId(nextStyleId);
-    if (!isCevio) {
-      setAiVoiceParamsModified(nextStyleId !== DEFAULT_STYLE_VALUE);
-    }
   };
 
   const handleResetParams = () => {
-    if (isCevio) {
-      setCevioParams(DEFAULT_CEVIO_PARAMS);
-    } else {
-      const defaults = selectedSpeaker?.presetDefaults;
-      setAiVoiceParams({
-        speed: defaults?.speed ?? 1.0,
-        pitch: defaults?.pitch ?? 1.0,
-        pitchRange: defaults?.pitchRange ?? 1.0,
-        volume: defaults?.volume ?? 1.0,
-        middlePause: defaults?.middlePause ?? 150,
-        longPause: defaults?.longPause ?? 370,
-        styleValue: 1.0,
-      });
-      setAiVoiceParamsModified(selectedStyleId !== DEFAULT_STYLE_VALUE);
-    }
+    setCevioParams(DEFAULT_CEVIO_PARAMS);
   };
 
-  const isParamsCustomized = useMemo(() => {
-    if (isCevio) {
-      return (
-        cevioParams.speed !== DEFAULT_CEVIO_PARAMS.speed ||
-        cevioParams.tone !== DEFAULT_CEVIO_PARAMS.tone ||
-        cevioParams.toneScale !== DEFAULT_CEVIO_PARAMS.toneScale ||
-        cevioParams.alpha !== DEFAULT_CEVIO_PARAMS.alpha ||
-        cevioParams.volume !== DEFAULT_CEVIO_PARAMS.volume ||
-        cevioParams.styleValue !== DEFAULT_CEVIO_PARAMS.styleValue
-      );
-    }
-    return aiVoiceParamsModified;
-  }, [aiVoiceParamsModified, cevioParams, isCevio]);
+  const isParamsCustomized = useMemo(
+    () =>
+      cevioParams.speed !== DEFAULT_CEVIO_PARAMS.speed ||
+      cevioParams.tone !== DEFAULT_CEVIO_PARAMS.tone ||
+      cevioParams.toneScale !== DEFAULT_CEVIO_PARAMS.toneScale ||
+      cevioParams.alpha !== DEFAULT_CEVIO_PARAMS.alpha ||
+      cevioParams.volume !== DEFAULT_CEVIO_PARAMS.volume ||
+      cevioParams.styleValue !== DEFAULT_CEVIO_PARAMS.styleValue,
+    [cevioParams]
+  );
 
   const handleCopyText = async (key: string, value: string) => {
     try {
@@ -435,8 +362,7 @@ export function ExternalTtsWorkspace({
 
   const sampleFilename = useMemo(() => {
     const sampleText = nonEmptyLines[0] ?? 'こんにちは';
-    const speakerName =
-      selectedSpeaker?.name ?? (isCevio ? 'さとうささら' : '琴葉 茜');
+    const speakerName = selectedSpeaker?.name ?? 'さとうささら';
     return buildAudioFilename(
       sampleText,
       speakerName,
@@ -444,15 +370,14 @@ export function ExternalTtsWorkspace({
       filenameSeparator,
       audioFormat
     );
-  }, [audioFormat, filenameSeparator, isCevio, nonEmptyLines, selectedSpeaker]);
+  }, [audioFormat, filenameSeparator, nonEmptyLines, selectedSpeaker]);
 
   const currentConfig: ExternalTtsConnectionConfig = useMemo(
     () => ({
       mode: connectionMode,
-      bridgeUrl: bridgeUrl.trim() || defaultBridgeUrl,
-      dllPath,
+      bridgeUrl: bridgeUrl.trim() || DEFAULT_CEVIO_BRIDGE_URL,
     }),
-    [bridgeUrl, connectionMode, defaultBridgeUrl, dllPath]
+    [bridgeUrl, connectionMode]
   );
 
   const synthesizeLineToWav = useCallback(
@@ -460,41 +385,18 @@ export function ExternalTtsWorkspace({
       if (!selectedSpeaker) {
         throw new Error('話者が選択されていません。');
       }
-      if (isCevio) {
-        return await synthesizeCevioSpeech(
-          currentConfig,
-          {
-            text: lineText,
-            cast: selectedSpeaker.id,
-            styleName: selectedStyleId,
-            params: cevioParams,
-          },
-          signal
-        );
-      }
-      return await synthesizeAiVoiceSpeech(
+      return await synthesizeCevioSpeech(
         currentConfig,
         {
           text: lineText,
-          presetName: selectedSpeaker.id,
+          cast: selectedSpeaker.id,
           styleName: selectedStyleId,
-          params: aiVoiceParams,
-          applyParams: aiVoiceParamsModified || selectedStyleId !== DEFAULT_STYLE_VALUE,
-          dllPath,
+          params: cevioParams,
         },
         signal
       );
     },
-    [
-      aiVoiceParams,
-      aiVoiceParamsModified,
-      cevioParams,
-      currentConfig,
-      dllPath,
-      isCevio,
-      selectedSpeaker,
-      selectedStyleId,
-    ]
+    [cevioParams, currentConfig, selectedSpeaker, selectedStyleId]
   );
 
   const handleTestPlay = async () => {
@@ -612,7 +514,7 @@ export function ExternalTtsWorkspace({
     setGenerationProgress({ current: 0, total: nonEmptyLines.length });
 
     const newJobs: ExternalSynthesisJob[] = nonEmptyLines.map((lineText, idx) => ({
-      id: `${engine}-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
+      id: `cevio-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
       lineNumber: idx + 1,
       text: lineText,
       speakerName: selectedSpeaker.name,
@@ -696,7 +598,7 @@ export function ExternalTtsWorkspace({
     setGenerationMode('merged');
     setGenerationProgress({ current: 0, total: nonEmptyLines.length });
 
-    const jobId = `${engine}-merged-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const jobId = `cevio-merged-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const firstLine = nonEmptyLines[0];
     const summaryText =
       nonEmptyLines.length === 1
@@ -907,7 +809,7 @@ export function ExternalTtsWorkspace({
           <div className="min-w-0 space-y-0.5">
             <div className="flex flex-wrap items-center gap-2.5">
               <h2 className="text-sm font-semibold text-[#111827]">
-                {engineLabel} API 接続
+                CeVIO AI API 接続
               </h2>
               {connectionState === 'connected' && (
                 <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#16A34A]">
@@ -937,12 +839,12 @@ export function ExternalTtsWorkspace({
               )}
               {connectionState === 'idle' && (
                 <span className="text-xs text-[#6B7280]">
-                  Windows 上の {engineLabel} と接続してください
+                  Windows 上の CeVIO AI と接続してください
                 </span>
               )}
             </div>
             {connectionError && (
-              <p className="text-xs text-[#DC2626] leading-relaxed pt-1">
+              <p className="text-xs text-[#DC2626] leading-relaxed pt-1 whitespace-pre-wrap break-words">
                 {connectionError}
               </p>
             )}
@@ -980,9 +882,7 @@ export function ExternalTtsWorkspace({
           <div className="px-6 pb-5 pt-4 border-t border-[#F3F4F6] bg-[#FAFAFA] space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <p className="text-xs text-[#4B5563] leading-relaxed">
-                {isCevio
-                  ? 'CeVIO AI は Windows 外部連携 COM インターフェイス（CeVIO.Talk.RemoteService2）を使用して音声合成を行います。'
-                  : 'A.I.VOICE は Windows 外部連携 API（AI.Talk.Editor.Api.dll / TtsControl）を使用して音声合成を行います。'}
+                CeVIO AI は Windows 外部連携インターフェイス（CeVIO.Talk.RemoteService2）を使用して音声合成を行います。
               </p>
 
               {isWindowsHost && (
@@ -1020,28 +920,10 @@ export function ExternalTtsWorkspace({
               )}
             </div>
 
-            {!isCevio && (
-              <div className="space-y-1">
-                <label
-                  htmlFor="aivoice-dll-path"
-                  className="block text-[11px] font-medium text-[#4B5563]"
-                >
-                  AI.Talk.Editor.Api.dll パス（標準インストール先と異なる場合）
-                </label>
-                <input
-                  id="aivoice-dll-path"
-                  type="text"
-                  value={dllPath}
-                  onChange={(e) => setDllPath(e.target.value)}
-                  className="w-full h-9 px-3 text-xs font-mono bg-white border border-[#D1D5DB] rounded-lg text-[#111827] focus:border-[#0F8A5F] focus:outline-none"
-                />
-              </div>
-            )}
-
             {connectionMode === 'local-win32' ? (
               <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 bg-white border border-[#E5E7EB] rounded-lg text-xs">
                 <span className="text-[#4B5563]">
-                  このサーバーは Windows 上で動作しているため、PowerShell 経由で直接 {engineLabel} の API を呼び出せます（起動していない場合は自動で起動します）。
+                  このサーバーは Windows 上で動作しているため、PowerShell 経由で直接 CeVIO AI の API を呼び出せます（起動していない場合は自動で起動します）。
                 </span>
                 <button
                   type="button"
@@ -1051,14 +933,14 @@ export function ExternalTtsWorkspace({
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#0F8A5F] hover:bg-[#0B6E4B] rounded-lg transition-colors whitespace-nowrap shrink-0"
                 >
                   <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>{engineLabel} に接続して話者取得</span>
+                  <span>CeVIO AI に接続して話者取得</span>
                 </button>
               </div>
             ) : (
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <p className="text-xs font-semibold text-[#111827]">
-                    Windows PC の {engineLabel} へ接続する手順
+                    Windows PC の CeVIO AI へ接続する手順
                   </p>
                   <div
                     role="tablist"
@@ -1102,9 +984,7 @@ export function ExternalTtsWorkspace({
                     </span>
                     <button
                       type="button"
-                      onClick={() =>
-                        downloadExternalBridgeScript(engine, currentOrigin, dllPath)
-                      }
+                      onClick={() => downloadCevioBridgeScript(currentOrigin)}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#111827] bg-white border border-[#D1D5DB] rounded-md hover:bg-[#F9FAFB] transition-colors whitespace-nowrap"
                     >
                       <Download className="w-3.5 h-3.5" aria-hidden="true" />
@@ -1203,14 +1083,14 @@ export function ExternalTtsWorkspace({
 
                     <form onSubmit={handleTunnelSubmit} className="space-y-2">
                       <label
-                        htmlFor={`${engine}-tunnel-url`}
+                        htmlFor="cevio-tunnel-url"
                         className="block font-medium text-[#111827]"
                       >
                         手順 3. 表示された <code className="font-mono">https://...</code> を貼り付けて接続
                       </label>
                       <div className="flex flex-col sm:flex-row gap-2">
                         <input
-                          id={`${engine}-tunnel-url`}
+                          id="cevio-tunnel-url"
                           type="url"
                           value={tunnelUrlInput}
                           onChange={(e) => setTunnelUrlInput(e.target.value)}
@@ -1235,22 +1115,22 @@ export function ExternalTtsWorkspace({
                       aria-label="ローカルブリッジ URL"
                       value={bridgeUrl}
                       onChange={(e) => setBridgeUrl(e.target.value)}
-                      placeholder={defaultBridgeUrl}
+                      placeholder={DEFAULT_CEVIO_BRIDGE_URL}
                       className="flex-1 h-10 px-3 text-xs font-mono bg-white border border-[#D1D5DB] rounded-lg text-[#111827] focus:border-[#0F8A5F] focus:outline-none"
                     />
                     <button
                       type="button"
                       onClick={() => {
                         setConnectionMode('bridge');
-                        setBridgeUrl(defaultBridgeUrl);
+                        setBridgeUrl(DEFAULT_CEVIO_BRIDGE_URL);
                         void connectAndLoadSpeakers({
                           mode: 'bridge',
-                          bridgeUrl: defaultBridgeUrl,
+                          bridgeUrl: DEFAULT_CEVIO_BRIDGE_URL,
                         });
                       }}
                       className="inline-flex items-center justify-center gap-1.5 px-4 h-10 text-xs font-semibold text-white bg-[#0F8A5F] hover:bg-[#0B6E4B] rounded-lg transition-colors whitespace-nowrap shrink-0"
                     >
-                      <span>{defaultBridgeUrl.replace('http://', '')} で接続</span>
+                      <span>{DEFAULT_CEVIO_BRIDGE_URL.replace('http://', '')} で接続</span>
                     </button>
                   </div>
                 )}
@@ -1268,7 +1148,7 @@ export function ExternalTtsWorkspace({
             type="button"
             onClick={() => setShowSpeakers((prev) => !prev)}
             aria-expanded={showSpeakers}
-            aria-controls={`${engine}-speaker-panel`}
+            aria-controls="cevio-speaker-panel"
             className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-[#F9FAFB] transition-colors"
           >
             <div className="min-w-0 space-y-1">
@@ -1304,7 +1184,7 @@ export function ExternalTtsWorkspace({
 
           {showSpeakers && (
             <div
-              id={`${engine}-speaker-panel`}
+              id="cevio-speaker-panel"
               className="px-6 pb-6 pt-4 border-t border-[#F3F4F6]"
             >
               <div className="grid grid-cols-1 md:grid-cols-[120px_1fr_1fr] gap-3 md:gap-4 items-center">
@@ -1317,16 +1197,16 @@ export function ExternalTtsWorkspace({
                   </span>
                 </div>
 
-                {/* Speaker / Preset Select */}
+                {/* Cast Select */}
                 <div className="space-y-1">
                   <label
-                    htmlFor={`${engine}-speaker-select`}
+                    htmlFor="cevio-speaker-select"
                     className="block text-[11px] font-medium text-[#6B7280]"
                   >
-                    {isCevio ? 'キャスト (Cast)' : 'ボイスプリセット (Voice Preset)'}
+                    キャスト (Cast)
                   </label>
                   <select
-                    id={`${engine}-speaker-select`}
+                    id="cevio-speaker-select"
                     value={selectedSpeakerId}
                     onChange={(e) => handleSpeakerChange(e.target.value)}
                     disabled={speakers.length === 0 || isGenerating}
@@ -1336,7 +1216,7 @@ export function ExternalTtsWorkspace({
                       <option value="">
                         {connectionState === 'connecting'
                           ? '話者を取得中...'
-                          : `${engineLabel} に接続してください`}
+                          : 'CeVIO AI に接続してください'}
                       </option>
                     ) : (
                       speakers.map((sp) => (
@@ -1352,21 +1232,19 @@ export function ExternalTtsWorkspace({
                 {/* Style / Emotion Select */}
                 <div className="space-y-1">
                   <label
-                    htmlFor={`${engine}-style-select`}
+                    htmlFor="cevio-style-select"
                     className="block text-[11px] font-medium text-[#6B7280]"
                   >
                     スタイル (感情)
                   </label>
                   <select
-                    id={`${engine}-style-select`}
+                    id="cevio-style-select"
                     value={selectedStyleId}
-                    onChange={(e) => handleStyleChange(e.target.value)}
+                    onChange={(e) => setSelectedStyleId(e.target.value)}
                     disabled={!selectedSpeaker || isGenerating}
                     className="w-full h-10 px-3 text-sm text-[#111827] bg-white border border-[#D1D5DB] rounded-lg focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6] disabled:text-[#9CA3AF] transition-colors"
                   >
-                    <option value={DEFAULT_STYLE_VALUE}>
-                      {isCevio ? '標準（既定）' : '標準（プリセット既定）'}
-                    </option>
+                    <option value={DEFAULT_STYLE_VALUE}>標準（既定）</option>
                     {availableStyles.map((st) => (
                       <option key={st.id} value={st.id}>
                         {st.name}
@@ -1385,7 +1263,7 @@ export function ExternalTtsWorkspace({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-3">
                 <label
-                  htmlFor={`${engine}-synthesis-text`}
+                  htmlFor="cevio-synthesis-text"
                   className="text-sm font-semibold text-[#111827]"
                 >
                   作成するテキスト
@@ -1418,7 +1296,7 @@ export function ExternalTtsWorkspace({
             </div>
 
             <textarea
-              id={`${engine}-synthesis-text`}
+              id="cevio-synthesis-text"
               value={textInput}
               onChange={(e) => {
                 setTextInput(e.target.value);
@@ -1429,7 +1307,7 @@ export function ExternalTtsWorkspace({
               onDrop={handleDrop}
               rows={6}
               disabled={isGenerating}
-              placeholder={`ここに ${engineLabel} で読み上げたいテキストを入力してください（または .txt ファイルをドラッグ＆ドロップ）。\n改行ごとに音声ファイルを作成し、「まとめて作成」で 1 本の結合音声と SRT 字幕を同時生成できます。`}
+              placeholder="ここに CeVIO AI で読み上げたいテキストを入力してください（または .txt ファイルをドラッグ＆ドロップ）。&#10;改行ごとに音声ファイルを作成し、「まとめて作成」で 1 本の結合音声と SRT 字幕を同時生成できます。"
               className={`w-full px-4 py-3 text-[15px] leading-relaxed bg-[#F8F9FA] border rounded-lg text-[#111827] placeholder:text-[#9CA3AF] focus:bg-white focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6] disabled:text-[#6B7280] transition-colors resize-y ${
                 isDraggingFile
                   ? 'border-[#0F8A5F] bg-[#0F8A5F]/5'
@@ -1560,185 +1438,80 @@ export function ExternalTtsWorkspace({
 
             {showParams && (
               <div className="mt-4 pt-4 border-t border-[#F3F4F6] space-y-4">
-                {isCevio ? (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-8 gap-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-8 gap-y-4">
+                  <ParamSlider
+                    id="cevio-speed"
+                    label="話す速さ (Speed)"
+                    value={cevioParams.speed}
+                    min={0}
+                    max={100}
+                    step={1}
+                    display={String(cevioParams.speed)}
+                    disabled={isGenerating}
+                    onChange={(v) => setCevioParams((p) => ({ ...p, speed: v }))}
+                  />
+                  <ParamSlider
+                    id="cevio-tone"
+                    label="高さ (Tone)"
+                    value={cevioParams.tone}
+                    min={0}
+                    max={100}
+                    step={1}
+                    display={String(cevioParams.tone)}
+                    disabled={isGenerating}
+                    onChange={(v) => setCevioParams((p) => ({ ...p, tone: v }))}
+                  />
+                  <ParamSlider
+                    id="cevio-tonescale"
+                    label="抑揚 (ToneScale)"
+                    value={cevioParams.toneScale}
+                    min={0}
+                    max={100}
+                    step={1}
+                    display={String(cevioParams.toneScale)}
+                    disabled={isGenerating}
+                    onChange={(v) =>
+                      setCevioParams((p) => ({ ...p, toneScale: v }))
+                    }
+                  />
+                  <ParamSlider
+                    id="cevio-alpha"
+                    label="声質 (Alpha)"
+                    value={cevioParams.alpha}
+                    min={0}
+                    max={100}
+                    step={1}
+                    display={String(cevioParams.alpha)}
+                    disabled={isGenerating}
+                    onChange={(v) => setCevioParams((p) => ({ ...p, alpha: v }))}
+                  />
+                  <ParamSlider
+                    id="cevio-volume"
+                    label="大きさ (Volume)"
+                    value={cevioParams.volume}
+                    min={0}
+                    max={100}
+                    step={1}
+                    display={String(cevioParams.volume)}
+                    disabled={isGenerating}
+                    onChange={(v) => setCevioParams((p) => ({ ...p, volume: v }))}
+                  />
+                  {selectedStyleId !== DEFAULT_STYLE_VALUE && (
                     <ParamSlider
-                      id="cevio-speed"
-                      label="話す速さ (Speed)"
-                      value={cevioParams.speed}
+                      id="cevio-style-value"
+                      label="選択スタイルの強さ"
+                      value={cevioParams.styleValue}
                       min={0}
                       max={100}
                       step={1}
-                      display={String(cevioParams.speed)}
-                      disabled={isGenerating}
-                      onChange={(v) => setCevioParams((p) => ({ ...p, speed: v }))}
-                    />
-                    <ParamSlider
-                      id="cevio-tone"
-                      label="高さ (Tone)"
-                      value={cevioParams.tone}
-                      min={0}
-                      max={100}
-                      step={1}
-                      display={String(cevioParams.tone)}
-                      disabled={isGenerating}
-                      onChange={(v) => setCevioParams((p) => ({ ...p, tone: v }))}
-                    />
-                    <ParamSlider
-                      id="cevio-tonescale"
-                      label="抑揚 (ToneScale)"
-                      value={cevioParams.toneScale}
-                      min={0}
-                      max={100}
-                      step={1}
-                      display={String(cevioParams.toneScale)}
+                      display={String(cevioParams.styleValue)}
                       disabled={isGenerating}
                       onChange={(v) =>
-                        setCevioParams((p) => ({ ...p, toneScale: v }))
+                        setCevioParams((p) => ({ ...p, styleValue: v }))
                       }
                     />
-                    <ParamSlider
-                      id="cevio-alpha"
-                      label="声質 (Alpha)"
-                      value={cevioParams.alpha}
-                      min={0}
-                      max={100}
-                      step={1}
-                      display={String(cevioParams.alpha)}
-                      disabled={isGenerating}
-                      onChange={(v) => setCevioParams((p) => ({ ...p, alpha: v }))}
-                    />
-                    <ParamSlider
-                      id="cevio-volume"
-                      label="大きさ (Volume)"
-                      value={cevioParams.volume}
-                      min={0}
-                      max={100}
-                      step={1}
-                      display={String(cevioParams.volume)}
-                      disabled={isGenerating}
-                      onChange={(v) => setCevioParams((p) => ({ ...p, volume: v }))}
-                    />
-                    {selectedStyleId !== DEFAULT_STYLE_VALUE && (
-                      <ParamSlider
-                        id="cevio-style-value"
-                        label="選択スタイルの強さ"
-                        value={cevioParams.styleValue}
-                        min={0}
-                        max={100}
-                        step={1}
-                        display={String(cevioParams.styleValue)}
-                        disabled={isGenerating}
-                        onChange={(v) =>
-                          setCevioParams((p) => ({ ...p, styleValue: v }))
-                        }
-                      />
-                    )}
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-8 gap-y-4">
-                    <ParamSlider
-                      id="aivoice-speed"
-                      label="話速 (Speed)"
-                      value={aiVoiceParams.speed}
-                      min={0.5}
-                      max={4.0}
-                      step={0.05}
-                      display={aiVoiceParams.speed.toFixed(2)}
-                      disabled={isGenerating}
-                      onChange={(v) => {
-                        setAiVoiceParams((p) => ({ ...p, speed: v }));
-                        setAiVoiceParamsModified(true);
-                      }}
-                    />
-                    <ParamSlider
-                      id="aivoice-pitch"
-                      label="高さ (Pitch)"
-                      value={aiVoiceParams.pitch}
-                      min={0.5}
-                      max={2.0}
-                      step={0.05}
-                      display={aiVoiceParams.pitch.toFixed(2)}
-                      disabled={isGenerating}
-                      onChange={(v) => {
-                        setAiVoiceParams((p) => ({ ...p, pitch: v }));
-                        setAiVoiceParamsModified(true);
-                      }}
-                    />
-                    <ParamSlider
-                      id="aivoice-pitchrange"
-                      label="抑揚 (PitchRange)"
-                      value={aiVoiceParams.pitchRange}
-                      min={0.0}
-                      max={2.0}
-                      step={0.05}
-                      display={aiVoiceParams.pitchRange.toFixed(2)}
-                      disabled={isGenerating}
-                      onChange={(v) => {
-                        setAiVoiceParams((p) => ({ ...p, pitchRange: v }));
-                        setAiVoiceParamsModified(true);
-                      }}
-                    />
-                    <ParamSlider
-                      id="aivoice-volume"
-                      label="音量 (Volume)"
-                      value={aiVoiceParams.volume}
-                      min={0.0}
-                      max={3.0}
-                      step={0.05}
-                      display={aiVoiceParams.volume.toFixed(2)}
-                      disabled={isGenerating}
-                      onChange={(v) => {
-                        setAiVoiceParams((p) => ({ ...p, volume: v }));
-                        setAiVoiceParamsModified(true);
-                      }}
-                    />
-                    <ParamSlider
-                      id="aivoice-middlepause"
-                      label="短ポーズ (ms)"
-                      value={aiVoiceParams.middlePause}
-                      min={80}
-                      max={500}
-                      step={10}
-                      display={`${aiVoiceParams.middlePause} ms`}
-                      disabled={isGenerating}
-                      onChange={(v) => {
-                        setAiVoiceParams((p) => ({ ...p, middlePause: v }));
-                        setAiVoiceParamsModified(true);
-                      }}
-                    />
-                    <ParamSlider
-                      id="aivoice-longpause"
-                      label="長ポーズ (ms)"
-                      value={aiVoiceParams.longPause}
-                      min={100}
-                      max={2000}
-                      step={10}
-                      display={`${aiVoiceParams.longPause} ms`}
-                      disabled={isGenerating}
-                      onChange={(v) => {
-                        setAiVoiceParams((p) => ({ ...p, longPause: v }));
-                        setAiVoiceParamsModified(true);
-                      }}
-                    />
-                    {selectedStyleId !== DEFAULT_STYLE_VALUE && (
-                      <ParamSlider
-                        id="aivoice-style-value"
-                        label="選択スタイルの割合"
-                        value={aiVoiceParams.styleValue}
-                        min={0}
-                        max={1}
-                        step={0.05}
-                        display={aiVoiceParams.styleValue.toFixed(2)}
-                        disabled={isGenerating}
-                        onChange={(v) => {
-                          setAiVoiceParams((p) => ({ ...p, styleValue: v }));
-                          setAiVoiceParamsModified(true);
-                        }}
-                      />
-                    )}
-                  </div>
-                )}
+                  )}
+                </div>
 
                 {isParamsCustomized && (
                   <div className="flex justify-end">
@@ -1801,8 +1574,8 @@ export function ExternalTtsWorkspace({
               )}
               stage={
                 generationMode === 'merged'
-                  ? `${engineLabel} で音声を結合して作成中...`
-                  : `${engineLabel} で音声を作成中...`
+                  ? 'CeVIO AI で音声を結合して作成中...'
+                  : 'CeVIO AI で音声を作成中...'
               }
               detail={`${generationProgress.current} / ${generationProgress.total} 行`}
             />
@@ -1813,10 +1586,7 @@ export function ExternalTtsWorkspace({
             <div className="text-xs text-[#6B7280] space-y-0.5">
               <div>保存先: ローカルのダウンロードフォルダ（自動ダウンロード）</div>
               <div className="font-mono text-[11px] text-[#6B7280]">
-                連携 API:{' '}
-                {isCevio
-                  ? 'CeVIO.Talk.RemoteService2.Talker2V40 (OutputWaveToFile)'
-                  : 'AI.Talk.Editor.Api.TtsControl (SaveAudioToFile)'}
+                連携 API: CeVIO.Talk.RemoteService2.Talker2V40 (OutputWaveToFile)
               </div>
             </div>
 
@@ -1899,7 +1669,7 @@ export function ExternalTtsWorkspace({
         <div className="px-6 py-4 border-b border-[#E5E7EB] flex items-center justify-between gap-4">
           <div className="flex items-baseline gap-3">
             <h2 className="text-base font-semibold text-[#111827]">
-              生成キュー・保存履歴（{engineLabel}）
+              生成キュー・保存履歴（CeVIO AI）
             </h2>
             <span className="text-xs font-mono tabular-nums text-[#6B7280]">
               {jobs.length}件
@@ -1923,7 +1693,7 @@ export function ExternalTtsWorkspace({
               まだ音声は作成されていません
             </p>
             <p className="text-xs text-[#6B7280]">
-              上のテキストボックスに文章を入力し、「音声作成」または「まとめて作成」を押すと {engineLabel} で合成・保存されます。
+              上のテキストボックスに文章を入力し、「音声作成」または「まとめて作成」を押すと CeVIO AI で合成・保存されます。
             </p>
           </div>
         ) : (

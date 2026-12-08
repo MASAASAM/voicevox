@@ -3728,7 +3728,6 @@ async function startServer() {
       platform: process.platform,
       isWindows: process.platform === 'win32',
       defaultCevioBridgeUrl: 'http://127.0.0.1:50031',
-      defaultAiVoiceBridgeUrl: 'http://127.0.0.1:50041',
     });
   });
 
@@ -3798,6 +3797,150 @@ async function startServer() {
     }
   });
 
+  const CEVIO_POWERSHELL_HELPERS = `
+function Format-StartHostError([int]$Code) {
+  switch ($Code) {
+    -1 { return "CeVIO AI のインストール状態が不明です（未インストールまたは未起動）。" }
+    -2 { return "CeVIO AI の実行ファイルが見つかりません。" }
+    -3 { return "CeVIO AI プロセスの起動に失敗しました。" }
+    -4 { return "CeVIO AI の起動待機がタイムアウトしました。手動で CeVIO AI を起動してから再試行してください。" }
+    -5 { return "別の外部連携クライアントが接続中か、起動競合が発生しました。" }
+    default { return "CeVIO AI ホストの起動に失敗しました (StartHost code: $Code)。" }
+  }
+}
+
+function Load-CevioDotNetAssembly {
+  $candidates = @()
+  if ($env:ProgramW6432) {
+    $candidates += (Join-Path $env:ProgramW6432 "CeVIO\\CeVIO AI\\CeVIO.Talk.RemoteService2.dll")
+  }
+  if ($env:ProgramFiles) {
+    $candidates += (Join-Path $env:ProgramFiles "CeVIO\\CeVIO AI\\CeVIO.Talk.RemoteService2.dll")
+  }
+  $prog86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+  if ($prog86) {
+    $candidates += (Join-Path $prog86 "CeVIO\\CeVIO AI\\CeVIO.Talk.RemoteService2.dll")
+  }
+  $candidates += "C:\\Program Files\\CeVIO\\CeVIO AI\\CeVIO.Talk.RemoteService2.dll"
+  foreach ($p in $candidates) {
+    if ($p -and (Test-Path -LiteralPath $p)) {
+      Add-Type -Path $p
+      return $true
+    }
+  }
+  return $false
+}
+
+function Open-CevioContext {
+  $service = $null
+  $talker = $null
+  $isDotNet = $false
+  $comError = $null
+
+  try {
+    try {
+      $service = New-Object -ComObject "CeVIO.Talk.RemoteService2.ServiceControl2V40"
+    } catch {
+      $service = New-Object -ComObject "CeVIO.Talk.RemoteService2.ServiceControl2"
+    }
+    $startCode = [int]$service.StartHost($false)
+    if ($startCode -ne 0) {
+      throw (Format-StartHostError $startCode)
+    }
+    try {
+      $talker = New-Object -ComObject "CeVIO.Talk.RemoteService2.Talker2V40"
+    } catch {
+      $talker = New-Object -ComObject "CeVIO.Talk.RemoteService2.Talker2"
+    }
+  } catch {
+    $comError = $_.Exception.Message
+    if ($null -ne $talker -and [System.Runtime.InteropServices.Marshal]::IsComObject($talker)) {
+      [System.Runtime.InteropServices.Marshal]::ReleaseComObject($talker) | Out-Null
+    }
+    if ($null -ne $service -and [System.Runtime.InteropServices.Marshal]::IsComObject($service)) {
+      [System.Runtime.InteropServices.Marshal]::ReleaseComObject($service) | Out-Null
+    }
+    $service = $null
+    $talker = $null
+  }
+
+  if ($null -eq $talker) {
+    $loaded = Load-CevioDotNetAssembly
+    if (-not $loaded) {
+      throw "CeVIO AI の COM / .NET インターフェイスを開けませんでした。CeVIO AI がインストールされているか確認してください。(詳細: $comError)"
+    }
+    $isDotNet = $true
+    $svcType = [System.Type]::GetType("CeVIO.Talk.RemoteService2.ServiceControl2V40, CeVIO.Talk.RemoteService2")
+    if ($null -eq $svcType) {
+      $svcType = [System.Type]::GetType("CeVIO.Talk.RemoteService2.ServiceControl2, CeVIO.Talk.RemoteService2")
+    }
+    if ($null -ne $svcType) {
+      $startCode = [int]($svcType::StartHost($false))
+      if ($startCode -ne 0) {
+        throw (Format-StartHostError $startCode)
+      }
+    }
+    try {
+      $talker = New-Object CeVIO.Talk.RemoteService2.Talker2V40
+    } catch {
+      $talker = New-Object CeVIO.Talk.RemoteService2.Talker2
+    }
+  }
+
+  $version = ""
+  try {
+    if ($isDotNet) {
+      $version = [string][CeVIO.Talk.RemoteService2.ServiceControl2V40]::HostVersion
+    } elseif ($null -ne $service) {
+      $version = [string]$service.HostVersion
+    }
+  } catch {}
+
+  return @{
+    Service = $service
+    Talker = $talker
+    Version = $version
+  }
+}
+
+function Close-CevioContext($CtxObj) {
+  if ($null -eq $CtxObj) { return }
+  if ($null -ne $CtxObj.Talker -and [System.Runtime.InteropServices.Marshal]::IsComObject($CtxObj.Talker)) {
+    [System.Runtime.InteropServices.Marshal]::ReleaseComObject($CtxObj.Talker) | Out-Null
+  }
+  if ($null -ne $CtxObj.Service -and [System.Runtime.InteropServices.Marshal]::IsComObject($CtxObj.Service)) {
+    [System.Runtime.InteropServices.Marshal]::ReleaseComObject($CtxObj.Service) | Out-Null
+  }
+}
+
+function Read-CevioArrayItems($ArrayObj) {
+  $list = New-Object System.Collections.Generic.List[object]
+  if ($null -eq $ArrayObj) { return $list }
+  if ($ArrayObj -is [System.Array]) {
+    foreach ($item in $ArrayObj) { $list.Add($item) }
+  } elseif ([System.Runtime.InteropServices.Marshal]::IsComObject($ArrayObj)) {
+    $len = [int]$ArrayObj.Length
+    for ($i = 0; $i -lt $len; $i++) {
+      $list.Add($ArrayObj.At($i))
+    }
+  } else {
+    foreach ($item in $ArrayObj) { $list.Add($item) }
+  }
+  return $list
+}
+`;
+
+  function formatPowerShellFailure(prefix: string, err: unknown): string {
+    if (err instanceof ProcessFailureError) {
+      const detail = err.stderr.trim();
+      return detail ? `${prefix}: ${err.message} (${detail})` : `${prefix}: ${err.message}`;
+    }
+    if (err instanceof Error) {
+      return `${prefix}: ${err.message}`;
+    }
+    return `${prefix}。`;
+  }
+
   app.get('/api/cevio/local/speakers', async (_req: Request, res: Response) => {
     if (process.platform !== 'win32') {
       res.status(400).json({
@@ -3812,53 +3955,49 @@ param([string]$PayloadPath)
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
 
-$service = $null
-$talker = $null
+${CEVIO_POWERSHELL_HELPERS}
+
+$ctxObj = $null
 try {
-  try {
-    $service = New-Object -ComObject "CeVIO.Talk.RemoteService2.ServiceControl2V40"
-  } catch {
-    $service = New-Object -ComObject "CeVIO.Talk.RemoteService2.ServiceControl2"
-  }
-  $service.StartHost($false) | Out-Null
-
-  try {
-    $talker = New-Object -ComObject "CeVIO.Talk.RemoteService2.Talker2V40"
-  } catch {
-    $talker = New-Object -ComObject "CeVIO.Talk.RemoteService2.Talker2"
-  }
-
-  $version = ""
-  try { $version = [string]$service.HostVersion } catch {}
-
-  $speakers = @()
-  foreach ($castName in $talker.AvailableCasts) {
+  $ctxObj = Open-CevioContext
+  $talker = $ctxObj.Talker
+  $speakers = New-Object System.Collections.Generic.List[object]
+  $castList = Read-CevioArrayItems $talker.AvailableCasts
+  foreach ($castName in $castList) {
     $castStr = [string]$castName
+    if ([string]::IsNullOrWhiteSpace($castStr)) { continue }
     $talker.Cast = $castStr
-    $styles = @()
-    foreach ($comp in $talker.Components) {
-      $styles += @{
+    $styles = New-Object System.Collections.Generic.List[object]
+    $compList = Read-CevioArrayItems $talker.Components
+    foreach ($comp in $compList) {
+      $styles.Add(@{
         id = [string]$comp.Name
         name = [string]$comp.Name
         defaultValue = [int]$comp.Value
-      }
+      })
     }
-    $speakers += @{
+    $speakers.Add(@{
       id = $castStr
       name = $castStr
       styles = $styles
-    }
+    })
   }
 
   $result = @{
+    ok = $true
     engine = "cevio"
-    version = $version
+    version = $ctxObj.Version
     speakers = $speakers
   }
-  Write-Output ($result | ConvertTo-Json -Depth 6 -Compress)
+  Write-Output ($result | ConvertTo-Json -Depth 8 -Compress)
+} catch {
+  $msg = $_.Exception.Message
+  if ($_.Exception.InnerException) {
+    $msg = "$msg ($($_.Exception.InnerException.Message))"
+  }
+  Write-Output (@{ ok = $false; error = $msg } | ConvertTo-Json -Depth 4 -Compress)
 } finally {
-  if ($talker -ne $null) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($talker) | Out-Null }
-  if ($service -ne $null) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($service) | Out-Null }
+  Close-CevioContext $ctxObj
 }
 `;
 
@@ -3866,14 +4005,24 @@ try {
       const { stdout } = await runWindowsPowerShellScript(psScript, {});
       const trimmed = stdout.trim();
       const jsonLine = trimmed.split(/\r?\n/).filter(Boolean).pop() ?? '{}';
-      const parsed = JSON.parse(jsonLine) as Record<string, unknown>;
+      const parsed = JSON.parse(jsonLine) as {
+        ok?: boolean;
+        error?: string;
+        engine?: string;
+        version?: string;
+        speakers?: unknown[];
+      };
+      if (parsed.ok === false) {
+        res.status(502).json({
+          error: `CeVIO AI の話者取得に失敗しました: ${parsed.error || '不明なエラー'}`,
+        });
+        return;
+      }
       res.json(parsed);
     } catch (err) {
-      const message =
-        err instanceof Error
-          ? `CeVIO AI の話者取得に失敗しました: ${err.message}`
-          : 'CeVIO AI の話者取得に失敗しました。';
-      res.status(502).json({ error: message });
+      res.status(502).json({
+        error: formatPowerShellFailure('CeVIO AI の話者取得に失敗しました', err),
+      });
     }
   });
 
@@ -3915,22 +4064,13 @@ param([string]$PayloadPath)
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
 
-$cfg = Get-Content -Path $PayloadPath -Raw -Encoding UTF8 | ConvertFrom-Json
-$service = $null
-$talker = $null
-try {
-  try {
-    $service = New-Object -ComObject "CeVIO.Talk.RemoteService2.ServiceControl2V40"
-  } catch {
-    $service = New-Object -ComObject "CeVIO.Talk.RemoteService2.ServiceControl2"
-  }
-  $service.StartHost($false) | Out-Null
+${CEVIO_POWERSHELL_HELPERS}
 
-  try {
-    $talker = New-Object -ComObject "CeVIO.Talk.RemoteService2.Talker2V40"
-  } catch {
-    $talker = New-Object -ComObject "CeVIO.Talk.RemoteService2.Talker2"
-  }
+$ctxObj = $null
+try {
+  $cfg = Get-Content -Path $PayloadPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  $ctxObj = Open-CevioContext
+  $talker = $ctxObj.Talker
 
   $talker.Cast = [string]$cfg.cast
   $talker.Speed = [uint32]$cfg.speed
@@ -3940,7 +4080,8 @@ try {
   $talker.Volume = [uint32]$cfg.volume
 
   if ($cfg.styleName -and $cfg.styleName -ne "__default__") {
-    foreach ($comp in $talker.Components) {
+    $compList = Read-CevioArrayItems $talker.Components
+    foreach ($comp in $compList) {
       if ([string]$comp.Name -eq [string]$cfg.styleName) {
         $comp.Value = [uint32]$cfg.styleValue
       } else {
@@ -3954,18 +4095,23 @@ try {
     $outFile = [string]$cfg.outFiles[$i]
     $ok = $talker.OutputWaveToFile($chunkText, $outFile)
     if (-not $ok) {
-      throw "CeVIO AI OutputWaveToFile failed for chunk $i"
+      throw "CeVIO AI OutputWaveToFile が false を返しました (chunk $i)。"
     }
   }
-  Write-Output "OK"
+  Write-Output (@{ ok = $true } | ConvertTo-Json -Compress)
+} catch {
+  $msg = $_.Exception.Message
+  if ($_.Exception.InnerException) {
+    $msg = "$msg ($($_.Exception.InnerException.Message))"
+  }
+  Write-Output (@{ ok = $false; error = $msg } | ConvertTo-Json -Depth 4 -Compress)
 } finally {
-  if ($talker -ne $null) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($talker) | Out-Null }
-  if ($service -ne $null) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($service) | Out-Null }
+  Close-CevioContext $ctxObj
 }
 `;
 
     try {
-      await runWindowsPowerShellScript(psScript, {
+      const { stdout } = await runWindowsPowerShellScript(psScript, {
         cast,
         styleName,
         styleValue,
@@ -3978,264 +4124,25 @@ try {
         outFiles,
       });
 
+      const trimmed = stdout.trim();
+      const jsonLine = trimmed.split(/\r?\n/).filter(Boolean).pop() ?? '{}';
+      const parsed = JSON.parse(jsonLine) as { ok?: boolean; error?: string };
+      if (parsed.ok === false) {
+        res.status(502).json({
+          error: `CeVIO AI での音声合成に失敗しました: ${parsed.error || '不明なエラー'}`,
+        });
+        return;
+      }
+
       const wavBuffers = await Promise.all(outFiles.map((f) => fs.readFile(f)));
       const merged = concatPcmWavBuffers(wavBuffers);
       res.setHeader('Content-Type', 'audio/wav');
       res.setHeader('Content-Length', String(merged.length));
       res.send(merged);
     } catch (err) {
-      const message =
-        err instanceof Error
-          ? `CeVIO AI での音声合成に失敗しました: ${err.message}`
-          : 'CeVIO AI での音声合成に失敗しました。';
-      res.status(502).json({ error: message });
-    } finally {
-      await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
-    }
-  });
-
-  app.get('/api/aivoice/local/speakers', async (req: Request, res: Response) => {
-    if (process.platform !== 'win32') {
-      res.status(400).json({
-        error:
-          'A.I.VOICE の直接 API 実行は Windows 環境のみ対応しています。クラウド環境または Linux/macOS からは、Windows 側で aivoice-bridge.ps1 を起動し、ブリッジ URL / トンネル URL 経由で接続してください。',
+      res.status(502).json({
+        error: formatPowerShellFailure('CeVIO AI での音声合成に失敗しました', err),
       });
-      return;
-    }
-
-    const dllPath =
-      typeof req.query.dllPath === 'string' ? req.query.dllPath.trim() : '';
-
-    const psScript = `
-param([string]$PayloadPath)
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$ErrorActionPreference = 'Stop'
-
-$cfg = Get-Content -Path $PayloadPath -Raw -Encoding UTF8 | ConvertFrom-Json
-$candidates = @()
-if ($cfg.dllPath) { $candidates += [string]$cfg.dllPath }
-if ($env:ProgramW6432) { $candidates += (Join-Path $env:ProgramW6432 "AI\\AIVoice\\AIVoiceEditor\\AI.Talk.Editor.Api.dll") }
-if ($env:ProgramFiles) { $candidates += (Join-Path $env:ProgramFiles "AI\\AIVoice\\AIVoiceEditor\\AI.Talk.Editor.Api.dll") }
-$candidates += "C:\\Program Files\\AI\\AIVoice\\AIVoiceEditor\\AI.Talk.Editor.Api.dll"
-
-$resolvedDll = $null
-foreach ($c in $candidates) {
-  if ($c -and (Test-Path -LiteralPath $c)) {
-    $resolvedDll = $c
-    break
-  }
-}
-if (-not $resolvedDll) {
-  throw "AI.Talk.Editor.Api.dll が見つかりません。A.I.VOICE Editor のインストール先を確認してください。"
-}
-
-Add-Type -Path $resolvedDll
-$tts = [AI.Talk.Editor.Api.TtsControl]::new()
-$hosts = $tts.GetAvailableHostNames()
-if ($hosts.Length -eq 0) {
-  throw "利用可能な A.I.VOICE ホストが見つかりません。"
-}
-$tts.Initialize($hosts[0])
-if ($tts.Status -eq [AI.Talk.Editor.Api.HostStatus]::NotRunning) {
-  $tts.StartHost()
-}
-$tts.Connect()
-try {
-  $speakers = @()
-  foreach ($presetName in $tts.VoicePresetNames) {
-    $presetStr = [string]$presetName
-    $styles = @()
-    $presetDefaults = $null
-    try {
-      $presetRaw = $tts.GetVoicePreset($presetStr)
-      if ($presetRaw) {
-        $presetObj = $presetRaw | ConvertFrom-Json
-        if ($presetObj.Styles) {
-          foreach ($st in $presetObj.Styles) {
-            $styles += @{
-              id = [string]$st.Name
-              name = [string]$st.Name
-              defaultValue = [double]$st.Value
-            }
-          }
-        }
-        $presetDefaults = @{
-          volume = [double]$presetObj.Volume
-          speed = [double]$presetObj.Speed
-          pitch = [double]$presetObj.Pitch
-          pitchRange = [double]$presetObj.PitchRange
-          middlePause = [int]$presetObj.MiddlePause
-          longPause = [int]$presetObj.LongPause
-        }
-      }
-    } catch {}
-    $speakers += @{
-      id = $presetStr
-      name = $presetStr
-      styles = $styles
-      presetDefaults = $presetDefaults
-    }
-  }
-
-  $result = @{
-    engine = "aivoice"
-    version = [string]$tts.Version
-    hostName = [string]$hosts[0]
-    speakers = $speakers
-  }
-  Write-Output ($result | ConvertTo-Json -Depth 8 -Compress)
-} finally {
-  $tts.Disconnect()
-}
-`;
-
-    try {
-      const { stdout } = await runWindowsPowerShellScript(psScript, { dllPath });
-      const trimmed = stdout.trim();
-      const jsonLine = trimmed.split(/\r?\n/).filter(Boolean).pop() ?? '{}';
-      const parsed = JSON.parse(jsonLine) as Record<string, unknown>;
-      res.json(parsed);
-    } catch (err) {
-      const message =
-        err instanceof Error
-          ? `A.I.VOICE の話者取得に失敗しました: ${err.message}`
-          : 'A.I.VOICE の話者取得に失敗しました。';
-      res.status(502).json({ error: message });
-    }
-  });
-
-  app.post('/api/aivoice/local/synthesize', async (req: Request, res: Response) => {
-    if (process.platform !== 'win32') {
-      res.status(400).json({
-        error:
-          'A.I.VOICE の直接 API 実行は Windows 環境のみ対応しています。ブリッジ URL / トンネル URL 経由で接続してください。',
-      });
-      return;
-    }
-
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    const text = typeof body.text === 'string' ? body.text.trim() : '';
-    const presetName = typeof body.presetName === 'string' ? body.presetName.trim() : '';
-    if (!text) {
-      res.status(400).json({ error: '読み上げるテキストが指定されていません。' });
-      return;
-    }
-    if (!presetName) {
-      res.status(400).json({ error: 'ボイスプリセット（話者）が指定されていません。' });
-      return;
-    }
-
-    const dllPath = typeof body.dllPath === 'string' ? body.dllPath.trim() : '';
-    const styleName = typeof body.styleName === 'string' ? body.styleName.trim() : '';
-    const styleValue = clampNum(body.styleValue, 0, 1, 1);
-    const speed = clampNum(body.speed, 0.5, 4.0, 1.0);
-    const pitch = clampNum(body.pitch, 0.5, 2.0, 1.0);
-    const pitchRange = clampNum(body.pitchRange, 0.0, 2.0, 1.0);
-    const volume = clampNum(body.volume, 0.0, 5.0, 1.0);
-    const middlePause = Math.round(clampNum(body.middlePause, 80, 500, 150));
-    const longPause = Math.round(clampNum(body.longPause, 100, 2000, 370));
-    const applyParams = Boolean(body.applyParams);
-
-    const outDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vv-aivoice-wav-'));
-    const outFile = path.join(outDir, 'output.wav');
-
-    const psScript = `
-param([string]$PayloadPath)
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$ErrorActionPreference = 'Stop'
-
-$cfg = Get-Content -Path $PayloadPath -Raw -Encoding UTF8 | ConvertFrom-Json
-$candidates = @()
-if ($cfg.dllPath) { $candidates += [string]$cfg.dllPath }
-if ($env:ProgramW6432) { $candidates += (Join-Path $env:ProgramW6432 "AI\\AIVoice\\AIVoiceEditor\\AI.Talk.Editor.Api.dll") }
-if ($env:ProgramFiles) { $candidates += (Join-Path $env:ProgramFiles "AI\\AIVoice\\AIVoiceEditor\\AI.Talk.Editor.Api.dll") }
-$candidates += "C:\\Program Files\\AI\\AIVoice\\AIVoiceEditor\\AI.Talk.Editor.Api.dll"
-
-$resolvedDll = $null
-foreach ($c in $candidates) {
-  if ($c -and (Test-Path -LiteralPath $c)) {
-    $resolvedDll = $c
-    break
-  }
-}
-if (-not $resolvedDll) {
-  throw "AI.Talk.Editor.Api.dll が見つかりません。"
-}
-
-Add-Type -Path $resolvedDll
-$tts = [AI.Talk.Editor.Api.TtsControl]::new()
-$hosts = $tts.GetAvailableHostNames()
-if ($hosts.Length -eq 0) {
-  throw "利用可能な A.I.VOICE ホストが見つかりません。"
-}
-$tts.Initialize($hosts[0])
-if ($tts.Status -eq [AI.Talk.Editor.Api.HostStatus]::NotRunning) {
-  $tts.StartHost()
-}
-$tts.Connect()
-try {
-  $tts.CurrentVoicePresetName = [string]$cfg.presetName
-
-  if ($cfg.applyParams) {
-    $presetRaw = $tts.GetVoicePreset([string]$cfg.presetName)
-    if ($presetRaw) {
-      $presetObj = $presetRaw | ConvertFrom-Json
-      $presetObj.Speed = [double]$cfg.speed
-      $presetObj.Pitch = [double]$cfg.pitch
-      $presetObj.PitchRange = [double]$cfg.pitchRange
-      $presetObj.Volume = [double]$cfg.volume
-      $presetObj.MiddlePause = [int]$cfg.middlePause
-      $presetObj.LongPause = [int]$cfg.longPause
-
-      if ($cfg.styleName -and $cfg.styleName -ne "__default__" -and $presetObj.Styles) {
-        foreach ($st in $presetObj.Styles) {
-          if ([string]$st.Name -eq [string]$cfg.styleName) {
-            $st.Value = [double]$cfg.styleValue
-          } else {
-            $st.Value = [double]0.0
-          }
-        }
-      }
-      $updatedJson = $presetObj | ConvertTo-Json -Depth 8 -Compress
-      $tts.SetVoicePreset($updatedJson)
-    }
-  }
-
-  $tts.Text = [string]$cfg.text
-  $tts.SaveAudioToFile([string]$cfg.outFile)
-  Write-Output "OK"
-} finally {
-  $tts.Disconnect()
-}
-`;
-
-    try {
-      await runWindowsPowerShellScript(psScript, {
-        dllPath,
-        presetName,
-        styleName,
-        styleValue,
-        speed,
-        pitch,
-        pitchRange,
-        volume,
-        middlePause,
-        longPause,
-        applyParams,
-        text,
-        outFile,
-      });
-
-      const wavBuf = await fs.readFile(outFile);
-      res.setHeader('Content-Type', 'audio/wav');
-      res.setHeader('Content-Length', String(wavBuf.length));
-      res.send(wavBuf);
-    } catch (err) {
-      const message =
-        err instanceof Error
-          ? `A.I.VOICE での音声合成に失敗しました: ${err.message}`
-          : 'A.I.VOICE での音声合成に失敗しました。';
-      res.status(502).json({ error: message });
     } finally {
       await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
     }

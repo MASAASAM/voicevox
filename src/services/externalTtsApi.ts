@@ -5,15 +5,12 @@ import {
   triggerBrowserDownload,
 } from './voicevoxApi';
 
-export type ExternalTtsEngine = 'cevio' | 'aivoice';
-
 export type ExternalTtsConnectionMode = 'local-win32' | 'bridge';
 
 export interface ExternalTtsCapabilities {
   platform: string;
   isWindows: boolean;
   defaultCevioBridgeUrl: string;
-  defaultAiVoiceBridgeUrl: string;
 }
 
 export interface ExternalSpeakerStyle {
@@ -22,26 +19,15 @@ export interface ExternalSpeakerStyle {
   defaultValue?: number;
 }
 
-export interface AiVoicePresetDefaults {
-  volume?: number;
-  speed?: number;
-  pitch?: number;
-  pitchRange?: number;
-  middlePause?: number;
-  longPause?: number;
-}
-
 export interface ExternalSpeaker {
   id: string;
   name: string;
   styles: ExternalSpeakerStyle[];
-  presetDefaults?: AiVoicePresetDefaults | null;
 }
 
 export interface ExternalSpeakersResponse {
-  engine: ExternalTtsEngine;
+  engine: 'cevio';
   version?: string;
-  hostName?: string;
   speakers: ExternalSpeaker[];
   viaProxy: boolean;
 }
@@ -55,16 +41,6 @@ export interface CevioVoiceParams {
   styleValue: number; // 0..100 (default 100)
 }
 
-export interface AiVoiceParams {
-  speed: number; // 0.50..4.00 (default 1.00)
-  pitch: number; // 0.50..2.00 (default 1.00)
-  pitchRange: number; // 0.00..2.00 (default 1.00)
-  volume: number; // 0.00..5.00 (default 1.00)
-  middlePause: number; // 80..500 ms (default 150)
-  longPause: number; // 100..2000 ms (default 370)
-  styleValue: number; // 0.00..1.00 (default 1.00)
-}
-
 export const DEFAULT_CEVIO_PARAMS: CevioVoiceParams = {
   speed: 50,
   tone: 50,
@@ -74,25 +50,11 @@ export const DEFAULT_CEVIO_PARAMS: CevioVoiceParams = {
   styleValue: 100,
 };
 
-export const DEFAULT_AIVOICE_PARAMS: AiVoiceParams = {
-  speed: 1.0,
-  pitch: 1.0,
-  pitchRange: 1.0,
-  volume: 1.0,
-  middlePause: 150,
-  longPause: 370,
-  styleValue: 1.0,
-};
-
 export const DEFAULT_CEVIO_BRIDGE_URL = 'http://127.0.0.1:50031';
-export const DEFAULT_AIVOICE_BRIDGE_URL = 'http://127.0.0.1:50041';
-export const DEFAULT_AIVOICE_DLL_PATH =
-  'C:\\Program Files\\AI\\AIVoice\\AIVoiceEditor\\AI.Talk.Editor.Api.dll';
 
 export interface ExternalTtsConnectionConfig {
   mode: ExternalTtsConnectionMode;
   bridgeUrl: string;
-  dllPath?: string;
 }
 
 export async function fetchExternalTtsCapabilities(
@@ -172,7 +134,7 @@ async function bridgeFetch(
       throw new Error('処理がキャンセルされました。');
     }
     throw new Error(
-      `${cleanBase} に接続できませんでした。Windows 側でブリッジスクリプトが起動しているか確認してください。`
+      `${cleanBase} に接続できませんでした。Windows 側で cevio-bridge.ps1 が起動しているか確認してください。`
     );
   }
 }
@@ -184,40 +146,32 @@ async function extractJsonError(res: Response, fallback: string): Promise<string
     if (data?.error) return data.error;
   } else {
     const text = await res.text().catch(() => '');
-    if (text.trim()) return `${fallback}: ${text.trim().slice(0, 200)}`;
+    if (text.trim()) return `${fallback}: ${text.trim().slice(0, 240)}`;
   }
   return `${fallback} (HTTP ${res.status})`;
 }
 
-export async function fetchExternalSpeakers(
-  engine: ExternalTtsEngine,
+export async function fetchCevioSpeakers(
   config: ExternalTtsConnectionConfig,
   signal?: AbortSignal
 ): Promise<ExternalSpeakersResponse> {
   if (config.mode === 'local-win32') {
-    const qs =
-      engine === 'aivoice' && config.dllPath?.trim()
-        ? `?dllPath=${encodeURIComponent(config.dllPath.trim())}`
-        : '';
-    const res = await fetch(`/api/${engine}/local/speakers${qs}`, {
+    const res = await fetch('/api/cevio/local/speakers', {
       cache: 'no-store',
       signal,
     });
     if (!res.ok) {
       throw new Error(
-        await extractJsonError(res, '話者一覧の取得に失敗しました')
+        await extractJsonError(res, 'CeVIO AI の話者一覧取得に失敗しました')
       );
     }
     const data = (await res.json()) as {
-      engine?: ExternalTtsEngine;
       version?: string;
-      hostName?: string;
       speakers?: ExternalSpeaker[];
     };
     return {
-      engine,
+      engine: 'cevio',
       version: data.version ?? '',
-      hostName: data.hostName,
       speakers: Array.isArray(data.speakers) ? data.speakers : [],
       viaProxy: false,
     };
@@ -234,19 +188,16 @@ export async function fetchExternalSpeakers(
   );
   if (!response.ok) {
     throw new Error(
-      await extractJsonError(response, '話者一覧の取得に失敗しました')
+      await extractJsonError(response, 'CeVIO AI の話者一覧取得に失敗しました')
     );
   }
   const data = (await response.json()) as {
-    engine?: ExternalTtsEngine;
     version?: string;
-    hostName?: string;
     speakers?: ExternalSpeaker[];
   };
   return {
-    engine,
+    engine: 'cevio',
     version: data.version ?? '',
-    hostName: data.hostName,
     speakers: Array.isArray(data.speakers) ? data.speakers : [],
     viaProxy,
   };
@@ -286,15 +237,6 @@ export interface SynthesizeCevioPayload {
   cast: string;
   styleName: string;
   params: CevioVoiceParams;
-}
-
-export interface SynthesizeAiVoicePayload {
-  text: string;
-  presetName: string;
-  styleName: string;
-  params: AiVoiceParams;
-  applyParams: boolean;
-  dllPath?: string;
 }
 
 export async function synthesizeCevioSpeech(
@@ -347,62 +289,10 @@ export async function synthesizeCevioSpeech(
   return blobs.length === 1 ? blobs[0] : await mergeWavBlobs(blobs);
 }
 
-export async function synthesizeAiVoiceSpeech(
-  config: ExternalTtsConnectionConfig,
-  payload: SynthesizeAiVoicePayload,
-  signal?: AbortSignal
-): Promise<Blob> {
-  const body = {
-    text: payload.text,
-    presetName: payload.presetName,
-    styleName: payload.styleName,
-    styleValue: payload.params.styleValue,
-    speed: payload.params.speed,
-    pitch: payload.params.pitch,
-    pitchRange: payload.params.pitchRange,
-    volume: payload.params.volume,
-    middlePause: payload.params.middlePause,
-    longPause: payload.params.longPause,
-    applyParams: payload.applyParams,
-    dllPath: payload.dllPath ?? config.dllPath ?? '',
-  };
-
-  if (config.mode === 'local-win32') {
-    const res = await fetch('/api/aivoice/local/synthesize', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal,
-    });
-    if (!res.ok) {
-      throw new Error(await extractJsonError(res, 'A.I.VOICE 音声合成に失敗しました'));
-    }
-    return await res.blob();
-  }
-
-  const { response } = await bridgeFetch(config.bridgeUrl, '/synthesize', {
-    method: 'POST',
-    payload: body,
-    accept: 'audio/wav',
-    signal,
-  });
-  if (!response.ok) {
-    throw new Error(
-      await extractJsonError(response, 'A.I.VOICE 音声合成に失敗しました')
-    );
-  }
-  return await response.blob();
-}
-
-export function downloadExternalBridgeScript(
-  engine: ExternalTtsEngine,
-  allowedOrigin: string,
-  customDllPath?: string
-): void {
+export function downloadCevioBridgeScript(allowedOrigin: string): void {
   const safeOrigin = allowedOrigin.replace(/['"`\\]/g, '');
 
-  if (engine === 'cevio') {
-    const psContent = `# CeVIO AI Local HTTP Bridge for VV Studio
+  const psContent = `# CeVIO AI Local HTTP Bridge for VV Studio
 # 実行方法 (PowerShell):
 #   powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\\cevio-bridge.ps1
 # 公開先: http://127.0.0.1:50031/
@@ -414,19 +304,125 @@ $ErrorActionPreference = 'Stop'
 $ListenPrefix = "http://127.0.0.1:50031/"
 $AllowedOrigins = @("${safeOrigin}", "http://localhost:3000", "http://127.0.0.1:3000")
 
-function Get-CevioObjects {
-  try {
-    $svc = New-Object -ComObject "CeVIO.Talk.RemoteService2.ServiceControl2V40"
-  } catch {
-    $svc = New-Object -ComObject "CeVIO.Talk.RemoteService2.ServiceControl2"
+function Format-StartHostError([int]$Code) {
+  switch ($Code) {
+    -1 { return "CeVIO AI のインストール状態が不明です（未インストールまたは未起動）。" }
+    -2 { return "CeVIO AI の実行ファイルが見つかりません。" }
+    -3 { return "CeVIO AI プロセスの起動に失敗しました。" }
+    -4 { return "CeVIO AI の起動待機がタイムアウトしました。手動で CeVIO AI を起動してから再試行してください。" }
+    -5 { return "別の外部連携クライアントが接続中か、起動競合が発生しました。" }
+    default { return "CeVIO AI ホストの起動に失敗しました (StartHost code: $Code)。" }
   }
-  $svc.StartHost($false) | Out-Null
-  try {
-    $tlk = New-Object -ComObject "CeVIO.Talk.RemoteService2.Talker2V40"
-  } catch {
-    $tlk = New-Object -ComObject "CeVIO.Talk.RemoteService2.Talker2"
+}
+
+function Load-CevioDotNetAssembly {
+  $candidates = @()
+  if ($env:ProgramW6432) {
+    $candidates += (Join-Path $env:ProgramW6432 "CeVIO\\CeVIO AI\\CeVIO.Talk.RemoteService2.dll")
   }
-  return @{ Service = $svc; Talker = $tlk }
+  if ($env:ProgramFiles) {
+    $candidates += (Join-Path $env:ProgramFiles "CeVIO\\CeVIO AI\\CeVIO.Talk.RemoteService2.dll")
+  }
+  $prog86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+  if ($prog86) {
+    $candidates += (Join-Path $prog86 "CeVIO\\CeVIO AI\\CeVIO.Talk.RemoteService2.dll")
+  }
+  $candidates += "C:\\Program Files\\CeVIO\\CeVIO AI\\CeVIO.Talk.RemoteService2.dll"
+  foreach ($p in $candidates) {
+    if ($p -and (Test-Path -LiteralPath $p)) {
+      Add-Type -Path $p
+      return $true
+    }
+  }
+  return $false
+}
+
+function Open-CevioContext {
+  $service = $null
+  $talker = $null
+  $isDotNet = $false
+
+  $comError = $null
+  try {
+    try {
+      $service = New-Object -ComObject "CeVIO.Talk.RemoteService2.ServiceControl2V40"
+    } catch {
+      $service = New-Object -ComObject "CeVIO.Talk.RemoteService2.ServiceControl2"
+    }
+    $startCode = [int]$service.StartHost($false)
+    if ($startCode -ne 0) {
+      throw (Format-StartHostError $startCode)
+    }
+    try {
+      $talker = New-Object -ComObject "CeVIO.Talk.RemoteService2.Talker2V40"
+    } catch {
+      $talker = New-Object -ComObject "CeVIO.Talk.RemoteService2.Talker2"
+    }
+  } catch {
+    $comError = $_.Exception.Message
+    if ($null -ne $talker -and [System.Runtime.InteropServices.Marshal]::IsComObject($talker)) {
+      [System.Runtime.InteropServices.Marshal]::ReleaseComObject($talker) | Out-Null
+    }
+    if ($null -ne $service -and [System.Runtime.InteropServices.Marshal]::IsComObject($service)) {
+      [System.Runtime.InteropServices.Marshal]::ReleaseComObject($service) | Out-Null
+    }
+    $service = $null
+    $talker = $null
+  }
+
+  if ($null -eq $talker) {
+    $loaded = Load-CevioDotNetAssembly
+    if (-not $loaded) {
+      throw "CeVIO AI の COM / .NET インターフェイスを開けませんでした。CeVIO AI がインストールされているか確認してください。(詳細: $comError)"
+    }
+    $isDotNet = $true
+    $startCode = [int][CeVIO.Talk.RemoteService2.ServiceControl2V40]::StartHost($false)
+    if ($startCode -ne 0) {
+      throw (Format-StartHostError $startCode)
+    }
+    $talker = New-Object CeVIO.Talk.RemoteService2.Talker2V40
+  }
+
+  $version = ""
+  try {
+    if ($isDotNet) {
+      $version = [string][CeVIO.Talk.RemoteService2.ServiceControl2V40]::HostVersion
+    } elseif ($null -ne $service) {
+      $version = [string]$service.HostVersion
+    }
+  } catch {}
+
+  return @{
+    Service = $service
+    Talker = $talker
+    Version = $version
+  }
+}
+
+function Close-CevioContext($CtxObj) {
+  if ($null -eq $CtxObj) { return }
+  if ($null -ne $CtxObj.Talker -and [System.Runtime.InteropServices.Marshal]::IsComObject($CtxObj.Talker)) {
+    [System.Runtime.InteropServices.Marshal]::ReleaseComObject($CtxObj.Talker) | Out-Null
+  }
+  if ($null -ne $CtxObj.Service -and [System.Runtime.InteropServices.Marshal]::IsComObject($CtxObj.Service)) {
+    [System.Runtime.InteropServices.Marshal]::ReleaseComObject($CtxObj.Service) | Out-Null
+  }
+}
+
+function Read-CevioArrayItems($ArrayObj) {
+  $list = New-Object System.Collections.Generic.List[object]
+  if ($null -eq $ArrayObj) { return $list }
+  if ($ArrayObj -is [System.Array]) {
+    foreach ($item in $ArrayObj) { $list.Add($item) }
+  } elseif ([System.Runtime.InteropServices.Marshal]::IsComObject($ArrayObj)) {
+    $len = [int]$ArrayObj.Length
+    for ($i = 0; $i -lt $len; $i++) {
+      $list.Add($ArrayObj.At($i))
+    }
+  } else {
+    foreach ($item in $ArrayObj) { $list.Add($item) }
+  }
+  return $list
 }
 
 function Write-JsonResponse($Context, [int]$StatusCode, $Object) {
@@ -476,38 +472,37 @@ try {
       }
 
       if ($req.HttpMethod -eq "GET" -and $path -eq "/speakers") {
-        $objs = Get-CevioObjects
+        $objs = Open-CevioContext
         try {
           $talker = $objs.Talker
-          $service = $objs.Service
-          $version = ""
-          try { $version = [string]$service.HostVersion } catch {}
-          $speakers = @()
-          foreach ($castName in $talker.AvailableCasts) {
+          $speakers = New-Object System.Collections.Generic.List[object]
+          $castList = Read-CevioArrayItems $talker.AvailableCasts
+          foreach ($castName in $castList) {
             $castStr = [string]$castName
+            if ([string]::IsNullOrWhiteSpace($castStr)) { continue }
             $talker.Cast = $castStr
-            $styles = @()
-            foreach ($comp in $talker.Components) {
-              $styles += @{
+            $styles = New-Object System.Collections.Generic.List[object]
+            $compList = Read-CevioArrayItems $talker.Components
+            foreach ($comp in $compList) {
+              $styles.Add(@{
                 id = [string]$comp.Name
                 name = [string]$comp.Name
                 defaultValue = [int]$comp.Value
-              }
+              })
             }
-            $speakers += @{
+            $speakers.Add(@{
               id = $castStr
               name = $castStr
               styles = $styles
-            }
+            })
           }
           Write-JsonResponse $ctx 200 @{
             engine = "cevio"
-            version = $version
+            version = $objs.Version
             speakers = $speakers
           }
         } finally {
-          if ($objs.Talker -ne $null) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($objs.Talker) | Out-Null }
-          if ($objs.Service -ne $null) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($objs.Service) | Out-Null }
+          Close-CevioContext $objs
         }
         continue
       }
@@ -526,7 +521,7 @@ try {
         }
 
         $tempWav = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "vv_cevio_" + [System.Guid]::NewGuid().ToString("N") + ".wav")
-        $objs = Get-CevioObjects
+        $objs = Open-CevioContext
         try {
           $talker = $objs.Talker
           $talker.Cast = $cast
@@ -539,7 +534,8 @@ try {
           $styleName = [string]$cfg.styleName
           if (-not [string]::IsNullOrWhiteSpace($styleName) -and $styleName -ne "__default__") {
             $styleVal = if ($null -ne $cfg.styleValue) { [uint32][Math]::Max(0, [Math]::Min(100, [int]$cfg.styleValue)) } else { [uint32]100 }
-            foreach ($comp in $talker.Components) {
+            $compList = Read-CevioArrayItems $talker.Components
+            foreach ($comp in $compList) {
               if ([string]$comp.Name -eq $styleName) {
                 $comp.Value = $styleVal
               } else {
@@ -561,232 +557,7 @@ try {
           $res.OutputStream.Close()
         } finally {
           if (Test-Path -LiteralPath $tempWav) { Remove-Item -LiteralPath $tempWav -Force -ErrorAction SilentlyContinue }
-          if ($objs.Talker -ne $null) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($objs.Talker) | Out-Null }
-          if ($objs.Service -ne $null) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($objs.Service) | Out-Null }
-        }
-        continue
-      }
-
-      Write-JsonResponse $ctx 404 @{ error = "Not Found" }
-    } catch {
-      Write-JsonResponse $ctx 500 @{ error = $_.Exception.Message }
-    }
-  }
-} finally {
-  $listener.Stop()
-}
-`;
-    const blob = new Blob([`\uFEFF${psContent}`], {
-      type: 'text/plain;charset=utf-8',
-    });
-    const url = URL.createObjectURL(blob);
-    triggerBrowserDownload(url, 'cevio-bridge.ps1');
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    return;
-  }
-
-  const safeDll = (customDllPath?.trim() || DEFAULT_AIVOICE_DLL_PATH).replace(
-    /"/g,
-    ''
-  );
-  const psContent = `# A.I.VOICE Local HTTP Bridge for VV Studio
-# 実行方法 (PowerShell):
-#   powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\\aivoice-bridge.ps1
-# 公開先: http://127.0.0.1:50041/
-# 外部トンネル例: cloudflared tunnel --url http://127.0.0.1:50041
-
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$ErrorActionPreference = 'Stop'
-
-$ListenPrefix = "http://127.0.0.1:50041/"
-$AllowedOrigins = @("${safeOrigin}", "http://localhost:3000", "http://127.0.0.1:3000")
-$CustomDllPath = "${safeDll}"
-
-function Resolve-AiVoiceDllPath {
-  $candidates = @($CustomDllPath)
-  if ($env:ProgramW6432) { $candidates += (Join-Path $env:ProgramW6432 "AI\\AIVoice\\AIVoiceEditor\\AI.Talk.Editor.Api.dll") }
-  if ($env:ProgramFiles) { $candidates += (Join-Path $env:ProgramFiles "AI\\AIVoice\\AIVoiceEditor\\AI.Talk.Editor.Api.dll") }
-  $candidates += "C:\\Program Files\\AI\\AIVoice\\AIVoiceEditor\\AI.Talk.Editor.Api.dll"
-
-  foreach ($c in $candidates) {
-    if ($c -and (Test-Path -LiteralPath $c)) { return $c }
-  }
-  throw "AI.Talk.Editor.Api.dll が見つかりません。スクリプト内の $CustomDllPath を確認してください。"
-}
-
-$dllPath = Resolve-AiVoiceDllPath
-Add-Type -Path $dllPath
-
-function Connect-AiVoice {
-  $tts = [AI.Talk.Editor.Api.TtsControl]::new()
-  $hosts = $tts.GetAvailableHostNames()
-  if ($hosts.Length -eq 0) {
-    throw "利用可能な A.I.VOICE ホストが見つかりません。"
-  }
-  $tts.Initialize($hosts[0])
-  if ($tts.Status -eq [AI.Talk.Editor.Api.HostStatus]::NotRunning) {
-    $tts.StartHost()
-  }
-  $tts.Connect()
-  return @{ Tts = $tts; HostName = [string]$hosts[0] }
-}
-
-function Write-JsonResponse($Context, [int]$StatusCode, $Object) {
-  $json = $Object | ConvertTo-Json -Depth 8 -Compress
-  $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
-  $Context.Response.StatusCode = $StatusCode
-  $Context.Response.ContentType = "application/json; charset=utf-8"
-  $Context.Response.ContentLength64 = $bytes.Length
-  $Context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
-  $Context.Response.OutputStream.Close()
-}
-
-$listener = New-Object System.Net.HttpListener
-$listener.Prefixes.Add($ListenPrefix)
-$listener.Start()
-Write-Host "A.I.VOICE Bridge listening at $ListenPrefix" -ForegroundColor Green
-Write-Host "Loaded DLL: $dllPath"
-Write-Host "Press Ctrl+C to stop."
-
-try {
-  while ($listener.IsListening) {
-    $ctx = $listener.GetContext()
-    $req = $ctx.Request
-    $res = $ctx.Response
-
-    $origin = $req.Headers["Origin"]
-    if ($origin -and ($AllowedOrigins -contains $origin)) {
-      $res.AddHeader("Access-Control-Allow-Origin", $origin)
-      $res.AddHeader("Vary", "Origin")
-    }
-    $res.AddHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-    $res.AddHeader("Access-Control-Allow-Headers", "Content-Type, Accept")
-    $res.AddHeader("Access-Control-Allow-Private-Network", "true")
-
-    if ($req.HttpMethod -eq "OPTIONS") {
-      $res.StatusCode = 204
-      $res.OutputStream.Close()
-      continue
-    }
-
-    $path = $req.Url.AbsolutePath.TrimEnd('/')
-    if ([string]::IsNullOrEmpty($path)) { $path = "/" }
-
-    try {
-      if ($req.HttpMethod -eq "GET" -and $path -eq "/health") {
-        Write-JsonResponse $ctx 200 @{ ok = $true; engine = "aivoice" }
-        continue
-      }
-
-      if ($req.HttpMethod -eq "GET" -and $path -eq "/speakers") {
-        $conn = Connect-AiVoice
-        $tts = $conn.Tts
-        try {
-          $speakers = @()
-          foreach ($presetName in $tts.VoicePresetNames) {
-            $presetStr = [string]$presetName
-            $styles = @()
-            $presetDefaults = $null
-            try {
-              $presetRaw = $tts.GetVoicePreset($presetStr)
-              if ($presetRaw) {
-                $presetObj = $presetRaw | ConvertFrom-Json
-                if ($presetObj.Styles) {
-                  foreach ($st in $presetObj.Styles) {
-                    $styles += @{
-                      id = [string]$st.Name
-                      name = [string]$st.Name
-                      defaultValue = [double]$st.Value
-                    }
-                  }
-                }
-                $presetDefaults = @{
-                  volume = [double]$presetObj.Volume
-                  speed = [double]$presetObj.Speed
-                  pitch = [double]$presetObj.Pitch
-                  pitchRange = [double]$presetObj.PitchRange
-                  middlePause = [int]$presetObj.MiddlePause
-                  longPause = [int]$presetObj.LongPause
-                }
-              }
-            } catch {}
-            $speakers += @{
-              id = $presetStr
-              name = $presetStr
-              styles = $styles
-              presetDefaults = $presetDefaults
-            }
-          }
-          Write-JsonResponse $ctx 200 @{
-            engine = "aivoice"
-            version = [string]$tts.Version
-            hostName = $conn.HostName
-            speakers = $speakers
-          }
-        } finally {
-          $tts.Disconnect()
-        }
-        continue
-      }
-
-      if ($req.HttpMethod -eq "POST" -and $path -eq "/synthesize") {
-        $reader = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
-        $rawBody = $reader.ReadToEnd()
-        $reader.Close()
-        $cfg = $rawBody | ConvertFrom-Json
-
-        $text = [string]$cfg.text
-        $presetName = [string]$cfg.presetName
-        if ([string]::IsNullOrWhiteSpace($text) -or [string]::IsNullOrWhiteSpace($presetName)) {
-          Write-JsonResponse $ctx 400 @{ error = "text と presetName は必須です。" }
-          continue
-        }
-
-        $tempWav = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "vv_aivoice_" + [System.Guid]::NewGuid().ToString("N") + ".wav")
-        $conn = Connect-AiVoice
-        $tts = $conn.Tts
-        try {
-          $tts.CurrentVoicePresetName = $presetName
-
-          if ($cfg.applyParams) {
-            $presetRaw = $tts.GetVoicePreset($presetName)
-            if ($presetRaw) {
-              $presetObj = $presetRaw | ConvertFrom-Json
-              if ($null -ne $cfg.speed) { $presetObj.Speed = [double]$cfg.speed }
-              if ($null -ne $cfg.pitch) { $presetObj.Pitch = [double]$cfg.pitch }
-              if ($null -ne $cfg.pitchRange) { $presetObj.PitchRange = [double]$cfg.pitchRange }
-              if ($null -ne $cfg.volume) { $presetObj.Volume = [double]$cfg.volume }
-              if ($null -ne $cfg.middlePause) { $presetObj.MiddlePause = [int]$cfg.middlePause }
-              if ($null -ne $cfg.longPause) { $presetObj.LongPause = [int]$cfg.longPause }
-
-              $styleName = [string]$cfg.styleName
-              if (-not [string]::IsNullOrWhiteSpace($styleName) -and $styleName -ne "__default__" -and $presetObj.Styles) {
-                $styleVal = if ($null -ne $cfg.styleValue) { [double]$cfg.styleValue } else { 1.0 }
-                foreach ($st in $presetObj.Styles) {
-                  if ([string]$st.Name -eq $styleName) {
-                    $st.Value = $styleVal
-                  } else {
-                    $st.Value = [double]0.0
-                  }
-                }
-              }
-              $updatedJson = $presetObj | ConvertTo-Json -Depth 8 -Compress
-              $tts.SetVoicePreset($updatedJson)
-            }
-          }
-
-          $tts.Text = $text
-          $tts.SaveAudioToFile($tempWav)
-
-          $wavBytes = [System.IO.File]::ReadAllBytes($tempWav)
-          $res.StatusCode = 200
-          $res.ContentType = "audio/wav"
-          $res.ContentLength64 = $wavBytes.Length
-          $res.OutputStream.Write($wavBytes, 0, $wavBytes.Length)
-          $res.OutputStream.Close()
-        } finally {
-          if (Test-Path -LiteralPath $tempWav) { Remove-Item -LiteralPath $tempWav -Force -ErrorAction SilentlyContinue }
-          $tts.Disconnect()
+          Close-CevioContext $objs
         }
         continue
       }
@@ -804,6 +575,6 @@ try {
     type: 'text/plain;charset=utf-8',
   });
   const url = URL.createObjectURL(blob);
-  triggerBrowserDownload(url, 'aivoice-bridge.ps1');
+  triggerBrowserDownload(url, 'cevio-bridge.ps1');
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

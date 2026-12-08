@@ -13,7 +13,6 @@ import {
   ChevronDown,
   ChevronUp,
   Mic,
-  Volume2,
 } from 'lucide-react';
 import type { ActiveTab, ConnectionState } from '../types/voicevox';
 
@@ -62,7 +61,6 @@ export function Sidebar({
   }[] = [
     { id: 'synthesis', label: '音声作成', icon: AudioWaveform },
     { id: 'cevio', label: '音声作成(Cevio AI)', icon: Mic },
-    { id: 'aivoice', label: '音声作成(A.I.VOICE)', icon: Volume2 },
     { id: 'transcribe', label: '文字起こし', icon: FileAudio },
     { id: 'pseudoTranscribe', label: '議事文字起こし', icon: FileText },
     { id: 'video', label: '動画作成', icon: Film },

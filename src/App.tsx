@@ -105,7 +105,6 @@ function buildPairedDefaultSlots(
 const TAB_LABELS: Record<ActiveTab, string> = {
   synthesis: '音声作成',
   cevio: '音声作成(Cevio AI)',
-  aivoice: '音声作成(A.I.VOICE)',
   transcribe: '文字起こし',
   pseudoTranscribe: '議事文字起こし',
   video: '動画作成',
@@ -1129,21 +1128,6 @@ export default function App() {
 
           <div className={activeTab === 'cevio' ? '' : 'hidden'}>
             <ExternalTtsWorkspace
-              engine="cevio"
-              onSendToVideo={({ audioFile, srtFile }) => {
-                setImportedVideoFiles({
-                  id: Date.now(),
-                  audioFile,
-                  srtFile,
-                });
-                setActiveTab('video');
-              }}
-            />
-          </div>
-
-          <div className={activeTab === 'aivoice' ? '' : 'hidden'}>
-            <ExternalTtsWorkspace
-              engine="aivoice"
               onSendToVideo={({ audioFile, srtFile }) => {
                 setImportedVideoFiles({
                   id: Date.now(),
