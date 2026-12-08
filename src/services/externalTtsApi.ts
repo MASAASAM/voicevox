@@ -562,9 +562,13 @@ function Open-CevioContext {
     } catch {
       $service = New-Object -ComObject "CeVIO.Talk.RemoteService2.ServiceControl2"
     }
-    $startCode = [int]$service.StartHost($false)
-    if ($startCode -ne 0) {
-      throw (Format-StartHostError $startCode)
+    $alreadyStarted = $false
+    try { $alreadyStarted = [bool]$service.IsHostStarted } catch {}
+    if (-not $alreadyStarted) {
+      $startCode = [int]$service.StartHost($false)
+      if ($startCode -ne 0) {
+        throw (Format-StartHostError $startCode)
+      }
     }
     try {
       $talker = New-Object -ComObject "CeVIO.Talk.RemoteService2.Talker2V40"
@@ -589,14 +593,24 @@ function Open-CevioContext {
       throw "CeVIO AI の COM / .NET インターフェイスを開けませんでした。CeVIO AI がインストールされているか確認してください。(詳細: $comError)"
     }
     $isDotNet = $true
-    $startCode = 0
+    $alreadyStarted = $false
     try {
-      $startCode = [int]([CeVIO.Talk.RemoteService2.ServiceControl2V40]::StartHost($false))
+      $alreadyStarted = [bool]([CeVIO.Talk.RemoteService2.ServiceControl2V40]::IsHostStarted)
     } catch {
-      $startCode = [int]([CeVIO.Talk.RemoteService2.ServiceControl2]::StartHost($false))
+      try {
+        $alreadyStarted = [bool]([CeVIO.Talk.RemoteService2.ServiceControl2]::IsHostStarted)
+      } catch {}
     }
-    if ($startCode -ne 0) {
-      throw (Format-StartHostError $startCode)
+    if (-not $alreadyStarted) {
+      $startCode = 0
+      try {
+        $startCode = [int]([CeVIO.Talk.RemoteService2.ServiceControl2V40]::StartHost($false))
+      } catch {
+        $startCode = [int]([CeVIO.Talk.RemoteService2.ServiceControl2]::StartHost($false))
+      }
+      if ($startCode -ne 0) {
+        throw (Format-StartHostError $startCode)
+      }
     }
     try {
       $talker = New-Object CeVIO.Talk.RemoteService2.Talker2V40

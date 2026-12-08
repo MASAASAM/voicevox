@@ -3733,39 +3733,173 @@ async function startServer() {
     return 'powershell.exe';
   }
 
+  let cevioLocalQueue: Promise<void> = Promise.resolve();
+
+  function enqueueCevioLocalTask<T>(
+    task: () => Promise<T>,
+    signal?: AbortSignal
+  ): Promise<T> {
+    const run = async (): Promise<T> => {
+      if (signal?.aborted) {
+        throw new Error('処理がキャンセルされました。');
+      }
+      return await task();
+    };
+    const next = cevioLocalQueue.then(run, run);
+    cevioLocalQueue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
   async function runWindowsPowerShellScript(
     scriptContent: string,
     payload: Record<string, unknown>,
-    signal?: AbortSignal
-  ): Promise<{ jsonText: string; stdout: string; stderr: string }> {
+    options?: {
+      signal?: AbortSignal;
+      timeoutMs?: number | null;
+    }
+  ): Promise<{ jsonText: string; stdout: string; stderr: string; lastStage: string }> {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vv-ext-tts-'));
     const scriptPath = path.join(tempDir, 'run.ps1');
     const payloadPath = path.join(tempDir, 'payload.json');
     const outPath = path.join(tempDir, 'out.json');
+    const stdoutPath = path.join(tempDir, 'stdout.log');
+    const stderrPath = path.join(tempDir, 'stderr.log');
+    const stagePath = path.join(tempDir, 'stage.txt');
+    const stdoutFh = await fs.open(stdoutPath, 'w');
+    const stderrFh = await fs.open(stderrPath, 'w');
     try {
       await fs.writeFile(scriptPath, `\uFEFF${scriptContent}`, 'utf8');
-      await fs.writeFile(payloadPath, `\uFEFF${JSON.stringify(payload)}`, 'utf8');
-      const { stdout, stderr } = await runProcess(
-        resolveWindowsPowerShellExe(),
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-STA',
-          '-File',
-          scriptPath,
-          '-PayloadPath',
-          payloadPath,
-          '-OutPath',
-          outPath,
-        ],
-        {
-          cwd: tempDir,
-          timeoutMs: 60000,
-          signal,
-        }
+      await fs.writeFile(
+        payloadPath,
+        `\uFEFF${JSON.stringify({ ...payload, stagePath })}`,
+        'utf8'
       );
+
+      const psExe = resolveWindowsPowerShellExe();
+      const psArgs = [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-STA',
+        '-File',
+        scriptPath,
+        '-PayloadPath',
+        payloadPath,
+        '-OutPath',
+        outPath,
+      ];
+
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(psExe, psArgs, {
+          cwd: tempDir,
+          shell: false,
+          stdio: ['ignore', stdoutFh.fd, stderrFh.fd],
+        });
+
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const cleanupListeners = () => {
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          options?.signal?.removeEventListener('abort', onAbort);
+        };
+
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanupListeners();
+          try {
+            child.kill();
+          } catch {
+            // ignore
+          }
+          reject(new Error('処理がキャンセルされました。'));
+        };
+
+        if (options?.signal) {
+          if (options.signal.aborted) {
+            onAbort();
+            return;
+          }
+          options.signal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        const timeoutMs = options?.timeoutMs ?? 0;
+        if (typeof timeoutMs === 'number' && timeoutMs > 0) {
+          timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanupListeners();
+            try {
+              child.kill();
+            } catch {
+              // ignore
+            }
+            reject(
+              new ProcessFailureError(
+                `${psExe} の処理が最大実行時間（${formatTimeoutDuration(timeoutMs)}）を超過してタイムアウトしました。`,
+                {
+                  command: psExe,
+                  exitCode: null,
+                  stderr: '',
+                  timedOut: true,
+                }
+              )
+            );
+          }, timeoutMs);
+        }
+
+        child.on('error', (err) => {
+          if (settled) return;
+          settled = true;
+          cleanupListeners();
+          reject(err);
+        });
+
+        // Listen on 'exit' (not 'close') with file-backed stdio so even if CeVIO AI.exe
+        // is spawned by StartHost($false) and inherits handles, Node never hangs waiting for close.
+        child.on('exit', (code) => {
+          if (settled) return;
+          settled = true;
+          cleanupListeners();
+          if (code === 0) {
+            resolve();
+          } else {
+            reject(
+              new ProcessFailureError(
+                `${psExe} が終了コード ${code ?? 'unknown'} で失敗しました。`,
+                {
+                  command: psExe,
+                  exitCode: code,
+                  stderr: '',
+                  timedOut: false,
+                }
+              )
+            );
+          }
+        });
+      });
+
+      await Promise.all([
+        stdoutFh.close().catch(() => {}),
+        stderrFh.close().catch(() => {}),
+      ]);
+
+      const [stdout, stderr, lastStage] = await Promise.all([
+        fs.readFile(stdoutPath, 'utf8').catch(() => ''),
+        fs.readFile(stderrPath, 'utf8').catch(() => ''),
+        fs
+          .readFile(stagePath, 'utf8')
+          .then((s) => s.trim())
+          .catch(() => ''),
+      ]);
+
       let jsonText = '';
       if (existsSync(outPath)) {
         jsonText = (await fs.readFile(outPath, 'utf8')).replace(/^\uFEFF/, '').trim();
@@ -3774,8 +3908,37 @@ async function startServer() {
         const trimmed = stdout.trim();
         jsonText = trimmed.split(/\r?\n/).filter(Boolean).pop() ?? '{}';
       }
-      return { jsonText, stdout, stderr };
+      return { jsonText, stdout, stderr, lastStage };
+    } catch (err) {
+      await Promise.all([
+        stdoutFh.close().catch(() => {}),
+        stderrFh.close().catch(() => {}),
+      ]);
+      const [stderr, lastStage] = await Promise.all([
+        fs
+          .readFile(stderrPath, 'utf8')
+          .then((s) => s.trim())
+          .catch(() => ''),
+        fs
+          .readFile(stagePath, 'utf8')
+          .then((s) => s.trim())
+          .catch(() => ''),
+      ]);
+      if (err instanceof ProcessFailureError) {
+        const stageSuffix = lastStage ? ` [実行中ステップ: ${lastStage}]` : '';
+        throw new ProcessFailureError(`${err.message}${stageSuffix}`, {
+          command: err.command,
+          exitCode: err.exitCode,
+          stderr: stderr || err.stderr,
+          timedOut: err.timedOut,
+        });
+      }
+      throw err;
     } finally {
+      await Promise.all([
+        stdoutFh.close().catch(() => {}),
+        stderrFh.close().catch(() => {}),
+      ]);
       await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
   }
@@ -3831,13 +3994,27 @@ async function startServer() {
       fetchBody = JSON.stringify(body.payload);
     }
 
+    req.setTimeout(0);
+    res.setTimeout(0);
+    const proxyAbort = new AbortController();
+    const onProxyClose = () => {
+      if (!res.writableFinished) {
+        proxyAbort.abort();
+      }
+    };
+    res.on('close', onProxyClose);
+
     try {
+      const fetchSignal =
+        endpointPath === '/synthesize'
+          ? proxyAbort.signal
+          : AbortSignal.any([proxyAbort.signal, AbortSignal.timeout(180000)]);
       const upstreamRes = await fetch(upstreamUrl.toString(), {
         method: expectedMethod,
         headers,
         body: fetchBody,
         redirect: 'error',
-        signal: AbortSignal.timeout(60000),
+        signal: fetchSignal,
       });
 
       const contentType = upstreamRes.headers.get('content-type') || 'application/octet-stream';
@@ -3846,11 +4023,15 @@ async function startServer() {
       res.setHeader('Content-Type', contentType);
       res.send(Buffer.from(arrayBuffer));
     } catch (err) {
-      const message =
-        err instanceof Error
-          ? `トンネル先 (${validatedBase.origin}) への接続に失敗しました: ${err.message}`
-          : 'トンネル先への接続に失敗しました。';
-      res.status(502).json({ error: message });
+      if (!res.headersSent && !proxyAbort.signal.aborted) {
+        const message =
+          err instanceof Error
+            ? `トンネル先 (${validatedBase.origin}) への接続に失敗しました: ${err.message}`
+            : 'トンネル先への接続に失敗しました。';
+        res.status(502).json({ error: message });
+      }
+    } finally {
+      res.off('close', onProxyClose);
     }
   });
 
@@ -3888,22 +4069,37 @@ function Load-CevioDotNetAssembly {
   return $false
 }
 
-function Open-CevioContext {
+function Set-CevioStage([string]$StagePath, [string]$Label) {
+  if ([string]::IsNullOrWhiteSpace($StagePath)) { return }
+  try {
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($StagePath, $Label, $enc)
+  } catch {}
+}
+
+function Open-CevioContext([string]$StagePath = "") {
   $service = $null
   $talker = $null
   $mode = "COM"
   $comError = $null
 
   try {
+    Set-CevioStage $StagePath "COM ServiceControl2 接続"
     try {
       $service = New-Object -ComObject "CeVIO.Talk.RemoteService2.ServiceControl2V40"
     } catch {
       $service = New-Object -ComObject "CeVIO.Talk.RemoteService2.ServiceControl2"
     }
-    $startCode = [int]$service.StartHost($false)
-    if ($startCode -ne 0) {
-      throw (Format-StartHostError $startCode)
+    $alreadyStarted = $false
+    try { $alreadyStarted = [bool]$service.IsHostStarted } catch {}
+    if (-not $alreadyStarted) {
+      Set-CevioStage $StagePath "StartHost (CeVIO AI 起動待機)"
+      $startCode = [int]$service.StartHost($false)
+      if ($startCode -ne 0) {
+        throw (Format-StartHostError $startCode)
+      }
     }
+    Set-CevioStage $StagePath "COM Talker2 取得"
     try {
       $talker = New-Object -ComObject "CeVIO.Talk.RemoteService2.Talker2V40"
     } catch {
@@ -3922,20 +4118,33 @@ function Open-CevioContext {
   }
 
   if ($null -eq $talker) {
+    Set-CevioStage $StagePath ".NET アセンブリ読込"
     $loaded = Load-CevioDotNetAssembly
     if (-not $loaded) {
       throw "CeVIO AI の COM / .NET インターフェイスを開けませんでした。CeVIO AI がインストールされているか確認してください。(詳細: $comError)"
     }
     $mode = "DotNet"
-    $startCode = 0
+    $alreadyStarted = $false
     try {
-      $startCode = [int]([CeVIO.Talk.RemoteService2.ServiceControl2V40]::StartHost($false))
+      $alreadyStarted = [bool]([CeVIO.Talk.RemoteService2.ServiceControl2V40]::IsHostStarted)
     } catch {
-      $startCode = [int]([CeVIO.Talk.RemoteService2.ServiceControl2]::StartHost($false))
+      try {
+        $alreadyStarted = [bool]([CeVIO.Talk.RemoteService2.ServiceControl2]::IsHostStarted)
+      } catch {}
     }
-    if ($startCode -ne 0) {
-      throw (Format-StartHostError $startCode)
+    if (-not $alreadyStarted) {
+      Set-CevioStage $StagePath ".NET StartHost (CeVIO AI 起動待機)"
+      $startCode = 0
+      try {
+        $startCode = [int]([CeVIO.Talk.RemoteService2.ServiceControl2V40]::StartHost($false))
+      } catch {
+        $startCode = [int]([CeVIO.Talk.RemoteService2.ServiceControl2]::StartHost($false))
+      }
+      if ($startCode -ne 0) {
+        throw (Format-StartHostError $startCode)
+      }
     }
+    Set-CevioStage $StagePath ".NET Talker2 取得"
     try {
       $talker = New-Object CeVIO.Talk.RemoteService2.Talker2V40
     } catch {
@@ -4010,12 +4219,15 @@ ${CEVIO_POWERSHELL_HELPERS}
 
 $ctxObj = $null
 try {
-  $ctxObj = Open-CevioContext
+  $cfg = Get-Content -Path $PayloadPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  $stagePath = [string]$cfg.stagePath
+  $ctxObj = Open-CevioContext $stagePath
   $talker = $ctxObj.Talker
   $speakers = New-Object System.Collections.Generic.List[object]
   $castErrors = New-Object System.Collections.Generic.List[string]
   $availableNames = New-Object System.Collections.Generic.List[string]
 
+  Set-CevioStage $stagePath "AvailableCasts 取得"
   $availableCasts = $talker.AvailableCasts
   if ($null -ne $availableCasts) {
     if ($availableCasts -is [System.Array]) {
@@ -4035,6 +4247,7 @@ try {
   foreach ($castStr in $availableNames) {
     $styles = New-Object System.Collections.Generic.List[object]
     try {
+      Set-CevioStage $stagePath "Components 取得 ($castStr)"
       $talker.Cast = $castStr
       $components = $talker.Components
       if ($null -ne $components) {
@@ -4075,6 +4288,7 @@ try {
     throw "利用可能なキャスト ($availJoin) の設定に失敗しました ($($ctxObj.Mode) モード): $errJoin"
   }
 
+  Set-CevioStage $stagePath "JSON 出力"
   $result = @{
     ok = $true
     engine = "cevio"
@@ -4083,6 +4297,7 @@ try {
     speakers = [object[]]$speakers.ToArray()
   }
   Write-Utf8JsonFile $OutPath $result
+  Set-CevioStage $stagePath "完了"
 } catch {
   $msg = $_.Exception.Message
   if ($_.Exception.InnerException) {
@@ -4094,8 +4309,24 @@ try {
 }
 `;
 
+    const abortController = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableFinished) {
+        abortController.abort();
+      }
+    };
+    res.on('close', onClientClose);
+
     try {
-      const { jsonText } = await runWindowsPowerShellScript(psScript, {});
+      const { jsonText } = await enqueueCevioLocalTask(
+        () =>
+          runWindowsPowerShellScript(
+            psScript,
+            {},
+            { signal: abortController.signal, timeoutMs: 180000 }
+          ),
+        abortController.signal
+      );
       const parsed = JSON.parse(jsonText) as {
         ok?: boolean;
         error?: string;
@@ -4111,9 +4342,13 @@ try {
       }
       res.json(parsed);
     } catch (err) {
-      res.status(502).json({
-        error: formatPowerShellFailure('CeVIO AI の話者取得に失敗しました', err),
-      });
+      if (!res.headersSent && !abortController.signal.aborted) {
+        res.status(502).json({
+          error: formatPowerShellFailure('CeVIO AI の話者取得に失敗しました', err),
+        });
+      }
+    } finally {
+      res.off('close', onClientClose);
     }
   });
 
@@ -4160,10 +4395,12 @@ ${CEVIO_POWERSHELL_HELPERS}
 $ctxObj = $null
 try {
   $cfg = Get-Content -Path $PayloadPath -Raw -Encoding UTF8 | ConvertFrom-Json
-  $ctxObj = Open-CevioContext
+  $stagePath = [string]$cfg.stagePath
+  $ctxObj = Open-CevioContext $stagePath
   $talker = $ctxObj.Talker
 
   $targetCast = [string]$cfg.cast
+  Set-CevioStage $stagePath "Cast 設定 ($targetCast)"
   try {
     $talker.Cast = $targetCast
   } catch {
@@ -4181,6 +4418,7 @@ try {
     throw "キャスト「$targetCast」を設定できませんでした ($($ctxObj.Mode) / 利用可能キャスト: [$availText]): $($_.Exception.Message)"
   }
 
+  Set-CevioStage $stagePath "音声パラメータ設定"
   $talker.Speed = [uint32]$cfg.speed
   $talker.Tone = [uint32]$cfg.tone
   $talker.ToneScale = [uint32]$cfg.toneScale
@@ -4188,6 +4426,7 @@ try {
   $talker.Volume = [uint32]$cfg.volume
 
   if ($cfg.styleName -and $cfg.styleName -ne "__default__") {
+    Set-CevioStage $stagePath "感情スタイル設定 ($($cfg.styleName))"
     $components = $talker.Components
     if ($null -ne $components) {
       if ($components -is [System.Array]) {
@@ -4212,14 +4451,18 @@ try {
     }
   }
 
-  for ($i = 0; $i -lt $cfg.chunks.Count; $i++) {
-    $chunkText = [string]$cfg.chunks[$i]
-    $outFile = [string]$cfg.outFiles[$i]
+  $chunkList = @($cfg.chunks)
+  $outFileList = @($cfg.outFiles)
+  for ($i = 0; $i -lt $chunkList.Count; $i++) {
+    $chunkText = [string]$chunkList[$i]
+    $outFile = [string]$outFileList[$i]
+    Set-CevioStage $stagePath "OutputWaveToFile ($($i + 1)/$($chunkList.Count))"
     $ok = $talker.OutputWaveToFile($chunkText, $outFile)
     if (-not $ok) {
-      throw "CeVIO AI OutputWaveToFile が false を返しました (chunk $i)。"
+      throw "CeVIO AI OutputWaveToFile が false を返しました (chunk $($i + 1)/$($chunkList.Count))。"
     }
   }
+  Set-CevioStage $stagePath "完了"
   Write-Utf8JsonFile $OutPath @{ ok = $true }
 } catch {
   $msg = $_.Exception.Message
@@ -4232,19 +4475,37 @@ try {
 }
 `;
 
+    req.setTimeout(0);
+    res.setTimeout(0);
+    const abortController = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableFinished) {
+        abortController.abort();
+      }
+    };
+    res.on('close', onClientClose);
+
     try {
-      const { jsonText } = await runWindowsPowerShellScript(psScript, {
-        cast,
-        styleName,
-        styleValue,
-        speed,
-        tone,
-        toneScale,
-        alpha,
-        volume,
-        chunks,
-        outFiles,
-      });
+      const { jsonText } = await enqueueCevioLocalTask(
+        () =>
+          runWindowsPowerShellScript(
+            psScript,
+            {
+              cast,
+              styleName,
+              styleValue,
+              speed,
+              tone,
+              toneScale,
+              alpha,
+              volume,
+              chunks,
+              outFiles,
+            },
+            { signal: abortController.signal, timeoutMs: 0 }
+          ),
+        abortController.signal
+      );
 
       const parsed = JSON.parse(jsonText) as { ok?: boolean; error?: string };
       if (parsed.ok === false) {
@@ -4260,10 +4521,13 @@ try {
       res.setHeader('Content-Length', String(merged.length));
       res.send(merged);
     } catch (err) {
-      res.status(502).json({
-        error: formatPowerShellFailure('CeVIO AI での音声合成に失敗しました', err),
-      });
+      if (!res.headersSent && !abortController.signal.aborted) {
+        res.status(502).json({
+          error: formatPowerShellFailure('CeVIO AI での音声合成に失敗しました', err),
+        });
+      }
     } finally {
+      res.off('close', onClientClose);
       await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
     }
   });
