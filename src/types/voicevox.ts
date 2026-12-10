@@ -91,6 +91,7 @@ export interface SynthesisJob {
 export type ActiveTab =
   | 'synthesis'
   | 'cevio'
+  | 'voisona'
   | 'transcribe'
   | 'pseudoTranscribe'
   | 'video'

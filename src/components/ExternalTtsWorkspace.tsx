@@ -263,7 +263,7 @@ export function ExternalTtsWorkspace({
     [bridgeUrl, connectionMode]
   );
 
-  // Detect host platform on mount; auto-connect if server is running locally on Windows
+  // Detect host platform on mount without auto-connecting or launching CeVIO AI
   useEffect(() => {
     const capController = new AbortController();
     fetchExternalTtsCapabilities(capController.signal)
@@ -272,7 +272,6 @@ export function ExternalTtsWorkspace({
         setIsWindowsHost(caps.isWindows);
         if (caps.isWindows) {
           setConnectionMode('local-win32');
-          void connectAndLoadSpeakers({ mode: 'local-win32' });
         }
       })
       .catch(() => {});
@@ -927,10 +926,7 @@ export function ExternalTtsWorkspace({
                 >
                   <button
                     type="button"
-                    onClick={() => {
-                      setConnectionMode('local-win32');
-                      void connectAndLoadSpeakers({ mode: 'local-win32' });
-                    }}
+                    onClick={() => setConnectionMode('local-win32')}
                     className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                       connectionMode === 'local-win32'
                         ? 'bg-[#0F8A5F] text-white'
@@ -957,7 +953,7 @@ export function ExternalTtsWorkspace({
             {connectionMode === 'local-win32' ? (
               <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 bg-white border border-[#E5E7EB] rounded-lg text-xs">
                 <span className="text-[#4B5563]">
-                  このサーバーは Windows 上で動作しているため、PowerShell 経由で直接 CeVIO AI の API を呼び出せます（起動していない場合は自動で起動します）。
+                  このサーバーは Windows 上で動作しているため、PowerShell 経由で直接 CeVIO AI の API を呼び出せます（CeVIO AI の自動起動は無効です。あらかじめ手動で CeVIO AI を起動してから接続してください）。
                 </span>
                 <button
                   type="button"
@@ -1014,7 +1010,7 @@ export function ExternalTtsWorkspace({
                 <div className="p-3.5 bg-white border border-[#E5E7EB] rounded-lg space-y-2.5 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-semibold text-[#111827]">
-                      手順 1. Windows PC で専用ローカルブリッジを起動（初回のみ保存）
+                      手順 1. CeVIO AI を手動で起動したうえで、Windows PC で専用ローカルブリッジを起動（初回のみ保存）
                     </span>
                     <button
                       type="button"

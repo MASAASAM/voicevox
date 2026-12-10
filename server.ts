@@ -4036,16 +4036,7 @@ async function startServer() {
   });
 
   const CEVIO_POWERSHELL_HELPERS = `
-function Format-StartHostError([int]$Code) {
-  switch ($Code) {
-    -1 { return "CeVIO AI のインストール状態が不明です（未インストールまたは未起動）。" }
-    -2 { return "CeVIO AI の実行ファイルが見つかりません。" }
-    -3 { return "CeVIO AI プロセスの起動に失敗しました。" }
-    -4 { return "CeVIO AI の起動待機がタイムアウトしました。手動で CeVIO AI を起動してから再試行してください。" }
-    -5 { return "別の外部連携クライアントが接続中か、起動競合が発生しました。" }
-    default { return "CeVIO AI ホストの起動に失敗しました (StartHost code: $Code)。" }
-  }
-}
+$CevioHostNotStartedMessage = "CeVIO AI が起動していません。自動起動は無効化されているため、あらかじめ CeVIO AI を手動で起動してから接続してください。"
 
 function Load-CevioDotNetAssembly {
   $candidates = @()
@@ -4082,6 +4073,7 @@ function Open-CevioContext([string]$StagePath = "") {
   $talker = $null
   $mode = "COM"
   $comError = $null
+  $hostNotStarted = $false
 
   try {
     Set-CevioStage $StagePath "COM ServiceControl2 接続"
@@ -4090,14 +4082,12 @@ function Open-CevioContext([string]$StagePath = "") {
     } catch {
       $service = New-Object -ComObject "CeVIO.Talk.RemoteService2.ServiceControl2"
     }
+    Set-CevioStage $StagePath "CeVIO AI 起動状態確認 (IsHostStarted)"
     $alreadyStarted = $false
     try { $alreadyStarted = [bool]$service.IsHostStarted } catch {}
     if (-not $alreadyStarted) {
-      Set-CevioStage $StagePath "StartHost (CeVIO AI 起動待機)"
-      $startCode = [int]$service.StartHost($false)
-      if ($startCode -ne 0) {
-        throw (Format-StartHostError $startCode)
-      }
+      $hostNotStarted = $true
+      throw $CevioHostNotStartedMessage
     }
     Set-CevioStage $StagePath "COM Talker2 取得"
     try {
@@ -4117,6 +4107,10 @@ function Open-CevioContext([string]$StagePath = "") {
     $talker = $null
   }
 
+  if ($hostNotStarted) {
+    throw $CevioHostNotStartedMessage
+  }
+
   if ($null -eq $talker) {
     Set-CevioStage $StagePath ".NET アセンブリ読込"
     $loaded = Load-CevioDotNetAssembly
@@ -4124,6 +4118,7 @@ function Open-CevioContext([string]$StagePath = "") {
       throw "CeVIO AI の COM / .NET インターフェイスを開けませんでした。CeVIO AI がインストールされているか確認してください。(詳細: $comError)"
     }
     $mode = "DotNet"
+    Set-CevioStage $StagePath ".NET CeVIO AI 起動状態確認 (IsHostStarted)"
     $alreadyStarted = $false
     try {
       $alreadyStarted = [bool]([CeVIO.Talk.RemoteService2.ServiceControl2V40]::IsHostStarted)
@@ -4133,16 +4128,7 @@ function Open-CevioContext([string]$StagePath = "") {
       } catch {}
     }
     if (-not $alreadyStarted) {
-      Set-CevioStage $StagePath ".NET StartHost (CeVIO AI 起動待機)"
-      $startCode = 0
-      try {
-        $startCode = [int]([CeVIO.Talk.RemoteService2.ServiceControl2V40]::StartHost($false))
-      } catch {
-        $startCode = [int]([CeVIO.Talk.RemoteService2.ServiceControl2]::StartHost($false))
-      }
-      if ($startCode -ne 0) {
-        throw (Format-StartHostError $startCode)
-      }
+      throw $CevioHostNotStartedMessage
     }
     Set-CevioStage $StagePath ".NET Talker2 取得"
     try {
@@ -4529,6 +4515,600 @@ try {
     } finally {
       res.off('close', onClientClose);
       await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  // --- VoiSona Talk REST API integration (default http://127.0.0.1:32766/api/talk/v1/) ---
+
+  const DEFAULT_VOISONA_BASE_URL = 'http://127.0.0.1:32766';
+  let voisonaTaskQueue: Promise<void> = Promise.resolve();
+
+  function enqueueVoiSonaTask<T>(
+    task: () => Promise<T>,
+    signal?: AbortSignal
+  ): Promise<T> {
+    const run = async (): Promise<T> => {
+      if (signal?.aborted) {
+        throw new Error('処理がキャンセルされました。');
+      }
+      return await task();
+    };
+    const next = voisonaTaskQueue.then(run, run);
+    voisonaTaskQueue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  async function resolveVoiSonaBaseUrl(
+    rawUrl: unknown
+  ): Promise<{ origin: string; isLocal: boolean }> {
+    const envUrl = process.env.VOISONA_URL?.trim();
+    const candidate =
+      (typeof rawUrl === 'string' && rawUrl.trim()) ||
+      envUrl ||
+      DEFAULT_VOISONA_BASE_URL;
+
+    const cleaned = candidate
+      .trim()
+      .replace(/\/api\/talk\/v1\/?$/i, '')
+      .replace(/\/+$/, '');
+
+    let parsed: URL;
+    try {
+      parsed = new URL(cleaned);
+    } catch {
+      throw new Error('VoiSona Talk の接続先 URL 形式が不正です。');
+    }
+
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback =
+      host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+
+    if (isLoopback) {
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('ローカル接続 URL は http:// または https:// で指定してください。');
+      }
+      return { origin: parsed.origin, isLocal: true };
+    }
+
+    const validated = await validateTunnelBaseUrl(cleaned);
+    return { origin: validated.origin, isLocal: false };
+  }
+
+  function buildVoiSonaHeaders(
+    rawUsername: unknown,
+    rawPassword: unknown,
+    accept = 'application/json'
+  ): Record<string, string> {
+    const username =
+      typeof rawUsername === 'string' && rawUsername.trim()
+        ? rawUsername.trim()
+        : (process.env.VOISONA_USERNAME?.trim() ?? '');
+    const password =
+      typeof rawPassword === 'string' && rawPassword.length > 0
+        ? rawPassword
+        : (process.env.VOISONA_PASSWORD ?? '');
+
+    const headers: Record<string, string> = {
+      Accept: accept,
+      'ngrok-skip-browser-warning': 'true',
+      'Bypass-Tunnel-Reminder': 'true',
+    };
+    if (username || password) {
+      headers.Authorization = `Basic ${Buffer.from(`${username}:${password}`, 'utf8').toString('base64')}`;
+    }
+    return headers;
+  }
+
+  function pickJapaneseDisplayName(raw: unknown, fallback: string): string {
+    if (typeof raw === 'string' && raw.trim()) {
+      return raw.trim();
+    }
+    if (Array.isArray(raw)) {
+      const jaItem = raw.find((item) => {
+        if (!item || typeof item !== 'object') return false;
+        const lang = String((item as Record<string, unknown>).language ?? '').toLowerCase();
+        return lang.startsWith('ja');
+      }) as Record<string, unknown> | undefined;
+      if (jaItem && typeof jaItem.name === 'string' && jaItem.name.trim()) {
+        return jaItem.name.trim();
+      }
+      for (const item of raw) {
+        if (typeof item === 'string' && item.trim()) return item.trim();
+        if (item && typeof item === 'object') {
+          const obj = item as Record<string, unknown>;
+          const v =
+            typeof obj.name === 'string'
+              ? obj.name
+              : typeof obj.display_name === 'string'
+                ? obj.display_name
+                : '';
+          if (v.trim()) return v.trim();
+        }
+      }
+    }
+    if (raw && typeof raw === 'object') {
+      const rec = raw as Record<string, unknown>;
+      for (const key of ['ja_JP', 'ja', 'en_US', 'en']) {
+        if (typeof rec[key] === 'string' && (rec[key] as string).trim()) {
+          return (rec[key] as string).trim();
+        }
+      }
+      for (const val of Object.values(rec)) {
+        if (typeof val === 'string' && val.trim()) return val.trim();
+      }
+    }
+    return fallback;
+  }
+
+  function normalizeVoiSonaVoicesPayload(raw: unknown): {
+    id: string;
+    voiceName: string;
+    voiceVersion: string;
+    displayName: string;
+    languages: string[];
+    defaultLanguage: string;
+    styles: { id: string; index: number; name: string }[];
+  }[] {
+    const list: unknown[] = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === 'object'
+        ? Array.isArray((raw as Record<string, unknown>).voices)
+          ? ((raw as Record<string, unknown>).voices as unknown[])
+          : Array.isArray((raw as Record<string, unknown>).items)
+            ? ((raw as Record<string, unknown>).items as unknown[])
+            : []
+        : [];
+
+    const normalized: {
+      id: string;
+      voiceName: string;
+      voiceVersion: string;
+      displayName: string;
+      languages: string[];
+      defaultLanguage: string;
+      styles: { id: string; index: number; name: string }[];
+    }[] = [];
+
+    for (const entry of list) {
+      if (!entry || typeof entry !== 'object') continue;
+      const obj = entry as Record<string, unknown>;
+      const voiceName =
+        typeof obj.voice_name === 'string'
+          ? obj.voice_name.trim()
+          : typeof obj.name === 'string'
+            ? obj.name.trim()
+            : '';
+      if (!voiceName) continue;
+
+      const voiceVersion =
+        typeof obj.voice_version === 'string'
+          ? obj.voice_version.trim()
+          : typeof obj.version === 'string'
+            ? obj.version.trim()
+            : '';
+
+      const displayName = pickJapaneseDisplayName(
+        obj.display_names ?? obj.display_name,
+        voiceName
+      );
+
+      const languages = Array.isArray(obj.languages)
+        ? obj.languages
+            .filter((l): l is string => typeof l === 'string' && l.trim().length > 0)
+            .map((l) => l.trim())
+        : [];
+      const defaultLanguage =
+        languages.find((l) => l.toLowerCase().startsWith('ja')) ??
+        languages[0] ??
+        'ja_JP';
+
+      const rawStyles = Array.isArray(obj.styles)
+        ? obj.styles
+        : Array.isArray(obj.style_names)
+          ? obj.style_names
+          : [];
+
+      const styles: { id: string; index: number; name: string }[] = [];
+      rawStyles.forEach((st, idx) => {
+        if (typeof st === 'string' && st.trim()) {
+          styles.push({ id: `${idx}:${st.trim()}`, index: idx, name: st.trim() });
+        } else if (st && typeof st === 'object') {
+          const stObj = st as Record<string, unknown>;
+          const rawStyleKey =
+            typeof stObj.style_name === 'string'
+              ? stObj.style_name.trim()
+              : typeof stObj.name === 'string'
+                ? stObj.name.trim()
+                : `style_${idx}`;
+          const stDisplay = pickJapaneseDisplayName(
+            stObj.display_names ?? stObj.display_name,
+            rawStyleKey
+          );
+          styles.push({
+            id: `${idx}:${rawStyleKey}`,
+            index: idx,
+            name: stDisplay,
+          });
+        }
+      });
+
+      const id = voiceVersion ? `${voiceName}@${voiceVersion}` : voiceName;
+      normalized.push({
+        id,
+        voiceName,
+        voiceVersion,
+        displayName,
+        languages: languages.length > 0 ? languages : [defaultLanguage],
+        defaultLanguage,
+        styles,
+      });
+    }
+
+    return normalized;
+  }
+
+  function formatVoiSonaHttpError(
+    status: number,
+    rawBody: string,
+    origin: string
+  ): string {
+    if (status === 401 || status === 403) {
+      return 'VoiSona Talk の認証に失敗しました (HTTP 401)。ユーザー名（VoiSona アカウントのメールアドレス等）と、VoiSona Talk の「環境設定 > API」で設定した API パスワードを確認してください。';
+    }
+    const detail = rawBody.trim().slice(0, 240);
+    return `VoiSona Talk API がエラーを返しました (${origin}, HTTP ${status})${detail ? `: ${detail}` : ''}`;
+  }
+
+  app.get('/api/voisona/config', (_req: Request, res: Response) => {
+    const defaultBaseUrl =
+      process.env.VOISONA_URL?.trim() || DEFAULT_VOISONA_BASE_URL;
+    const hasEnvCredentials = Boolean(
+      process.env.VOISONA_USERNAME?.trim() || process.env.VOISONA_PASSWORD
+    );
+    res.json({
+      defaultBaseUrl,
+      hasEnvCredentials,
+    });
+  });
+
+  app.post('/api/voisona/voices', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    let target: { origin: string; isLocal: boolean };
+    try {
+      target = await resolveVoiSonaBaseUrl(body.baseUrl);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : '接続先 URL が不正です。',
+      });
+      return;
+    }
+
+    const headers = buildVoiSonaHeaders(body.username, body.password, 'application/json');
+    const voicesUrl = `${target.origin}/api/talk/v1/voices`;
+
+    try {
+      const upstream = await fetch(voicesUrl, {
+        method: 'GET',
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.timeout(30000),
+      });
+
+      if (!upstream.ok) {
+        const errText = await upstream.text().catch(() => '');
+        res.status(upstream.status === 401 ? 401 : 502).json({
+          error: formatVoiSonaHttpError(upstream.status, errText, target.origin),
+        });
+        return;
+      }
+
+      const rawJson = await upstream.json();
+      const voices = normalizeVoiSonaVoicesPayload(rawJson);
+      res.json({
+        engine: 'voisona',
+        baseUrl: target.origin,
+        isLocal: target.isLocal,
+        voices,
+      });
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      res.status(502).json({
+        error: `${target.origin} の VoiSona Talk API に接続できませんでした。VoiSona Talk を起動し、「編集 > 環境設定 > API」で REST API を有効にしてください。(${rawMsg})`,
+      });
+    }
+  });
+
+  app.post('/api/voisona/synthesize', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    let target: { origin: string; isLocal: boolean };
+    try {
+      target = await resolveVoiSonaBaseUrl(body.baseUrl);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : '接続先 URL が不正です。',
+      });
+      return;
+    }
+
+    const text = typeof body.text === 'string' ? body.text.trim() : '';
+    const voiceName = typeof body.voiceName === 'string' ? body.voiceName.trim() : '';
+    const voiceVersion =
+      typeof body.voiceVersion === 'string' ? body.voiceVersion.trim() : '';
+    const language =
+      typeof body.language === 'string' && body.language.trim()
+        ? body.language.trim()
+        : 'ja_JP';
+
+    if (!text) {
+      res.status(400).json({ error: '読み上げるテキストが指定されていません。' });
+      return;
+    }
+    if (!voiceName) {
+      res.status(400).json({ error: 'ボイスライブラリが指定されていません。' });
+      return;
+    }
+
+    const rawParams =
+      body.params && typeof body.params === 'object'
+        ? (body.params as Record<string, unknown>)
+        : {};
+    const speed = clampNum(rawParams.speed, 0.5, 2.0, 1.0);
+    const pitch = clampNum(rawParams.pitch, -12.0, 12.0, 0.0);
+    const intonation = clampNum(rawParams.intonation, 0.0, 2.0, 1.0);
+    const alp = clampNum(rawParams.alp, -1.0, 1.0, 0.0);
+    const huskiness = clampNum(rawParams.huskiness, -20.0, 20.0, 0.0);
+    const volume = clampNum(rawParams.volume, -8.0, 8.0, 0.0);
+    const styleValue = clampNum(rawParams.styleValue, 0.0, 1.0, 1.0);
+
+    const styleIndex =
+      typeof body.styleIndex === 'number' && Number.isInteger(body.styleIndex) && body.styleIndex >= 0
+        ? body.styleIndex
+        : null;
+    const styleCount =
+      typeof body.styleCount === 'number' && Number.isInteger(body.styleCount) && body.styleCount > 0
+        ? Math.min(32, body.styleCount)
+        : 0;
+
+    const globalParameters: Record<string, unknown> = {};
+    if (Math.abs(speed - 1.0) > 1e-4) globalParameters.speed = Number(speed.toFixed(2));
+    if (Math.abs(pitch) > 1e-4) globalParameters.pitch = Number(pitch.toFixed(2));
+    if (Math.abs(intonation - 1.0) > 1e-4) globalParameters.intonation = Number(intonation.toFixed(2));
+    if (Math.abs(alp) > 1e-4) globalParameters.alp = Number(alp.toFixed(2));
+    if (Math.abs(huskiness) > 1e-4) globalParameters.huskiness = Number(huskiness.toFixed(1));
+    if (Math.abs(volume) > 1e-4) globalParameters.volume = Number(volume.toFixed(1));
+
+    if (styleIndex !== null && styleCount > 0 && styleIndex < styleCount) {
+      const weights = Array.from({ length: styleCount }, (_, idx) =>
+        idx === styleIndex ? Math.max(0.01, Number(styleValue.toFixed(2))) : 0.0
+      );
+      globalParameters.style_weights = weights;
+    }
+
+    const headers = buildVoiSonaHeaders(
+      body.username,
+      body.password,
+      'application/json, audio/wav'
+    );
+    const chunks = splitTextForCevioServer(text, 180);
+
+    req.setTimeout(0);
+    res.setTimeout(0);
+    const abortController = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableFinished) {
+        abortController.abort();
+      }
+    };
+    res.on('close', onClientClose);
+
+    const outDir = target.isLocal
+      ? await fs.mkdtemp(path.join(os.tmpdir(), 'vv-voisona-wav-'))
+      : null;
+
+    const sleepAbortable = (ms: number) =>
+      new Promise<void>((resolve, reject) => {
+        if (abortController.signal.aborted) {
+          reject(new Error('処理がキャンセルされました。'));
+          return;
+        }
+        const t = setTimeout(() => {
+          abortController.signal.removeEventListener('abort', onAb);
+          resolve();
+        }, ms);
+        const onAb = () => {
+          clearTimeout(t);
+          reject(new Error('処理がキャンセルされました。'));
+        };
+        abortController.signal.addEventListener('abort', onAb, { once: true });
+      });
+
+    const synthesizeSingleChunk = async (
+      chunkText: string,
+      chunkIdx: number
+    ): Promise<Buffer> => {
+      const synthEndpoint = `${target.origin}/api/talk/v1/speech-syntheses`;
+      const chunkFilePath = outDir ? path.join(outDir, `chunk_${chunkIdx}.wav`) : null;
+
+      const payload: Record<string, unknown> = {
+        text: chunkText,
+        language,
+        voice_name: voiceName,
+        force_enqueue: true,
+      };
+      if (voiceVersion) {
+        payload.voice_version = voiceVersion;
+      }
+      if (Object.keys(globalParameters).length > 0) {
+        payload.global_parameters = globalParameters;
+      }
+      if (target.isLocal && chunkFilePath) {
+        payload.destination = 'file';
+        payload.output_file_path = chunkFilePath;
+        payload.can_overwrite_file = true;
+      } else {
+        payload.destination = 'memory';
+      }
+
+      const postRes = await fetch(synthEndpoint, {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+        redirect: 'error',
+        signal: abortController.signal,
+      });
+
+      if (!postRes.ok) {
+        const errText = await postRes.text().catch(() => '');
+        if (!target.isLocal && (postRes.status === 400 || postRes.status === 422)) {
+          throw new Error(
+            `リモート接続先の VoiSona Talk が直接 WAV 取得に対応していない可能性があります（ローカル実行または VoiSona Talk v1.3.7 以降をご利用ください）。詳細: ${errText.slice(0, 200)}`
+          );
+        }
+        throw new Error(formatVoiSonaHttpError(postRes.status, errText, target.origin));
+      }
+
+      const postContentType = (postRes.headers.get('content-type') || '').toLowerCase();
+      if (postContentType.includes('audio/')) {
+        return Buffer.from(await postRes.arrayBuffer());
+      }
+
+      const postData = (await postRes.json().catch(() => ({}))) as Record<string, unknown>;
+      const uuid = typeof postData.uuid === 'string' ? postData.uuid : '';
+      if (!uuid) {
+        if (chunkFilePath && existsSync(chunkFilePath)) {
+          return await fs.readFile(chunkFilePath);
+        }
+        throw new Error('VoiSona Talk API から合成タスク ID（uuid）を取得できませんでした。');
+      }
+
+      const statusUrl = `${synthEndpoint}/${encodeURIComponent(uuid)}`;
+      let finalTaskData: Record<string, unknown> = postData;
+
+      try {
+        while (true) {
+          if (abortController.signal.aborted) {
+            throw new Error('処理がキャンセルされました。');
+          }
+
+          const stateRaw = String(finalTaskData.state ?? '').toLowerCase();
+          if (stateRaw === 'succeeded' || stateRaw === 'completed' || stateRaw === 'done') {
+            break;
+          }
+          if (stateRaw === 'failed' || stateRaw === 'error') {
+            const errDetail =
+              typeof finalTaskData.error === 'string'
+                ? finalTaskData.error
+                : typeof finalTaskData.message === 'string'
+                  ? finalTaskData.message
+                  : JSON.stringify(finalTaskData).slice(0, 200);
+            throw new Error(`VoiSona Talk の音声合成タスクが失敗しました: ${errDetail}`);
+          }
+          if (stateRaw === 'canceled' || stateRaw === 'cancelled') {
+            throw new Error('VoiSona Talk 側で音声合成タスクがキャンセルされました。');
+          }
+
+          await sleepAbortable(120);
+
+          const pollRes = await fetch(statusUrl, {
+            method: 'GET',
+            headers,
+            redirect: 'error',
+            signal: abortController.signal,
+          });
+          if (!pollRes.ok) {
+            const errText = await pollRes.text().catch(() => '');
+            throw new Error(formatVoiSonaHttpError(pollRes.status, errText, target.origin));
+          }
+          const pollCt = (pollRes.headers.get('content-type') || '').toLowerCase();
+          if (pollCt.includes('audio/')) {
+            return Buffer.from(await pollRes.arrayBuffer());
+          }
+          finalTaskData = (await pollRes.json().catch(() => ({}))) as Record<string, unknown>;
+        }
+
+        if (target.isLocal && chunkFilePath) {
+          // Wait briefly if OS filesystem flush lags slightly behind task completion
+          for (let attempt = 0; attempt < 20; attempt++) {
+            if (existsSync(chunkFilePath)) {
+              const buf = await fs.readFile(chunkFilePath);
+              if (buf.length >= 44) return buf;
+            }
+            await sleepAbortable(80);
+          }
+          throw new Error(
+            `VoiSona Talk の WAV 出力ファイルが見つかりませんでした (${chunkFilePath})。`
+          );
+        }
+
+        // Remote WAV retrieval: check base64 fields or dedicated /wav endpoint
+        const base64Audio =
+          typeof finalTaskData.wav === 'string'
+            ? finalTaskData.wav
+            : typeof finalTaskData.audio_data === 'string'
+              ? finalTaskData.audio_data
+              : typeof finalTaskData.audio === 'string'
+                ? finalTaskData.audio
+                : null;
+        if (base64Audio) {
+          return Buffer.from(base64Audio, 'base64');
+        }
+
+        for (const suffix of ['/wav', '/audio']) {
+          const wavRes = await fetch(`${statusUrl}${suffix}`, {
+            method: 'GET',
+            headers: buildVoiSonaHeaders(body.username, body.password, 'audio/wav, application/octet-stream'),
+            redirect: 'error',
+            signal: abortController.signal,
+          });
+          if (wavRes.ok) {
+            return Buffer.from(await wavRes.arrayBuffer());
+          }
+        }
+
+        throw new Error(
+          'リモート接続先から WAV データを取得できませんでした。ローカル PC 上で VV Studio を起動して接続してください。'
+        );
+      } finally {
+        void fetch(statusUrl, {
+          method: 'DELETE',
+          headers,
+          redirect: 'error',
+        }).catch(() => {});
+      }
+    };
+
+    try {
+      const wavBuffers = await enqueueVoiSonaTask(async () => {
+        const bufs: Buffer[] = [];
+        for (let i = 0; i < chunks.length; i++) {
+          bufs.push(await synthesizeSingleChunk(chunks[i], i));
+        }
+        return bufs;
+      }, abortController.signal);
+
+      const merged = concatPcmWavBuffers(wavBuffers);
+      res.setHeader('Content-Type', 'audio/wav');
+      res.setHeader('Content-Length', String(merged.length));
+      res.send(merged);
+    } catch (err) {
+      if (!res.headersSent && !abortController.signal.aborted) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'VoiSona Talk での音声合成に失敗しました。';
+        res.status(502).json({ error: message });
+      }
+    } finally {
+      res.off('close', onClientClose);
+      if (outDir) {
+        await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
+      }
     }
   });
 

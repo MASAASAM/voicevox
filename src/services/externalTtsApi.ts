@@ -517,16 +517,7 @@ $ErrorActionPreference = 'Stop'
 $ListenPrefix = "http://127.0.0.1:50031/"
 $AllowedOrigins = @("${safeOrigin}", "http://localhost:3000", "http://127.0.0.1:3000")
 
-function Format-StartHostError([int]$Code) {
-  switch ($Code) {
-    -1 { return "CeVIO AI のインストール状態が不明です（未インストールまたは未起動）。" }
-    -2 { return "CeVIO AI の実行ファイルが見つかりません。" }
-    -3 { return "CeVIO AI プロセスの起動に失敗しました。" }
-    -4 { return "CeVIO AI の起動待機がタイムアウトしました。手動で CeVIO AI を起動してから再試行してください。" }
-    -5 { return "別の外部連携クライアントが接続中か、起動競合が発生しました。" }
-    default { return "CeVIO AI ホストの起動に失敗しました (StartHost code: $Code)。" }
-  }
-}
+$CevioHostNotStartedMessage = "CeVIO AI が起動していません。自動起動は無効化されているため、あらかじめ CeVIO AI を手動で起動してから接続してください。"
 
 function Load-CevioDotNetAssembly {
   $candidates = @()
@@ -554,6 +545,7 @@ function Open-CevioContext {
   $service = $null
   $talker = $null
   $isDotNet = $false
+  $hostNotStarted = $false
 
   $comError = $null
   try {
@@ -565,10 +557,8 @@ function Open-CevioContext {
     $alreadyStarted = $false
     try { $alreadyStarted = [bool]$service.IsHostStarted } catch {}
     if (-not $alreadyStarted) {
-      $startCode = [int]$service.StartHost($false)
-      if ($startCode -ne 0) {
-        throw (Format-StartHostError $startCode)
-      }
+      $hostNotStarted = $true
+      throw $CevioHostNotStartedMessage
     }
     try {
       $talker = New-Object -ComObject "CeVIO.Talk.RemoteService2.Talker2V40"
@@ -587,6 +577,10 @@ function Open-CevioContext {
     $talker = $null
   }
 
+  if ($hostNotStarted) {
+    throw $CevioHostNotStartedMessage
+  }
+
   if ($null -eq $talker) {
     $loaded = Load-CevioDotNetAssembly
     if (-not $loaded) {
@@ -602,15 +596,7 @@ function Open-CevioContext {
       } catch {}
     }
     if (-not $alreadyStarted) {
-      $startCode = 0
-      try {
-        $startCode = [int]([CeVIO.Talk.RemoteService2.ServiceControl2V40]::StartHost($false))
-      } catch {
-        $startCode = [int]([CeVIO.Talk.RemoteService2.ServiceControl2]::StartHost($false))
-      }
-      if ($startCode -ne 0) {
-        throw (Format-StartHostError $startCode)
-      }
+      throw $CevioHostNotStartedMessage
     }
     try {
       $talker = New-Object CeVIO.Talk.RemoteService2.Talker2V40

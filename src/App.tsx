@@ -43,6 +43,7 @@ import {
 import { SpeakersDirectory } from './components/SpeakersDirectory';
 import { ApiDirectory } from './components/ApiDirectory';
 import { ExternalTtsWorkspace } from './components/ExternalTtsWorkspace';
+import { VoiSonaWorkspace } from './components/VoiSonaWorkspace';
 
 const DEFAULT_VOICE_PARAMS: VoiceParams = {
   speedScale: 1.0,
@@ -105,6 +106,7 @@ function buildPairedDefaultSlots(
 const TAB_LABELS: Record<ActiveTab, string> = {
   synthesis: '音声作成',
   cevio: 'Cevio AI',
+  voisona: 'VoiSona Talk',
   transcribe: '文字起こし',
   pseudoTranscribe: '議事文字起こし',
   video: '動画作成',
@@ -1128,6 +1130,19 @@ export default function App() {
 
           <div className={activeTab === 'cevio' ? '' : 'hidden'}>
             <ExternalTtsWorkspace
+              onSendToVideo={({ audioFile, srtFile }) => {
+                setImportedVideoFiles({
+                  id: Date.now(),
+                  audioFile,
+                  srtFile,
+                });
+                setActiveTab('video');
+              }}
+            />
+          </div>
+
+          <div className={activeTab === 'voisona' ? '' : 'hidden'}>
+            <VoiSonaWorkspace
               onSendToVideo={({ audioFile, srtFile }) => {
                 setImportedVideoFiles({
                   id: Date.now(),

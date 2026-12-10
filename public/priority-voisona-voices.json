@@ -1,0 +1,22 @@
+{
+  "priorityVoices": [
+    { "voice": "田中傘", "style": "普通" },
+    { "voice": "梵そよぎ", "style": "普通" },
+    { "voice": "さとうささら", "style": "普通" },
+    { "voice": "すずきつづみ", "style": "クール" },
+    { "voice": "タカハシ", "style": "普通" },
+    { "voice": "双葉湊音", "style": "普通" },
+    { "voice": "知声", "style": "普通" },
+    { "voice": "玉姫", "style": "普通" }
+  ],
+  "priorityStyles": [
+    "普通",
+    "標準",
+    "ノーマル",
+    "Neutral",
+    "落ち着き",
+    "クール",
+    "嬉しい",
+    "元気"
+  ]
+}
