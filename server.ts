@@ -2125,9 +2125,9 @@ async function startServer() {
           ? parsedOutline
           : 2;
 
-      const rawAlignment = String(req.body?.alignment ?? 'bottom');
+      const rawAlignment = String(req.body?.alignment ?? 'top');
       const alignment: SubtitleAlignment =
-        rawAlignment === 'top' || rawAlignment === 'middle' ? rawAlignment : 'bottom';
+        rawAlignment === 'bottom' || rawAlignment === 'middle' ? rawAlignment : 'top';
       const assAlignment = alignment === 'top' ? 6 : alignment === 'middle' ? 10 : 2;
 
       const rawMaxChars = String(req.body?.maxCharsPerLine ?? '').trim();
@@ -3118,9 +3118,9 @@ async function startServer() {
           ? parsedOutline
           : 2;
 
-      const rawAlignment = String(req.body?.alignment ?? 'bottom');
+      const rawAlignment = String(req.body?.alignment ?? 'top');
       const alignment: SubtitleAlignment =
-        rawAlignment === 'top' || rawAlignment === 'middle' ? rawAlignment : 'bottom';
+        rawAlignment === 'bottom' || rawAlignment === 'middle' ? rawAlignment : 'top';
       const assAlignment = alignment === 'top' ? 6 : alignment === 'middle' ? 10 : 2;
 
       const rawMaxChars = String(req.body?.maxCharsPerLine ?? '').trim();
