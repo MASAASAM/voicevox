@@ -842,7 +842,7 @@ async function resamplePcmForMpeg1(
 
 export async function convertWavBlobToMp3(
   wavBlob: Blob,
-  kbps = 192,
+  kbps = 160,
   onProgress?: (ratio: number) => void
 ): Promise<Blob> {
   const arrayBuffer = await wavBlob.arrayBuffer();

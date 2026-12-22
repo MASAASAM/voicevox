@@ -334,7 +334,7 @@ type VideoPresetOption =
   | 'medium'
   | 'slow';
 type VideoFpsOption = 'auto' | '5' | '15' | '24' | '30' | '60';
-type AudioBitrateOption = '96k' | '128k' | '192k' | '256k' | '320k';
+type AudioBitrateOption = '96k' | '128k' | '160k' | '192k' | '256k' | '320k';
 type VideoTuneOption = 'stillimage' | 'none' | 'animation' | 'film';
 type SubtitleFontOption =
   | 'auto'
@@ -376,6 +376,7 @@ const ALLOWED_VIDEO_FPS: readonly VideoFpsOption[] = [
 const ALLOWED_AUDIO_BITRATES: readonly AudioBitrateOption[] = [
   '96k',
   '128k',
+  '160k',
   '192k',
   '256k',
   '320k',
@@ -2176,12 +2177,12 @@ async function startServer() {
         ? (rawFps as VideoFpsOption)
         : 'auto';
 
-      const rawAudioBitrate = String(req.body?.audioBitrate ?? '192k');
+      const rawAudioBitrate = String(req.body?.audioBitrate ?? '160k');
       const audioBitrate: AudioBitrateOption = ALLOWED_AUDIO_BITRATES.includes(
         rawAudioBitrate as AudioBitrateOption
       )
         ? (rawAudioBitrate as AudioBitrateOption)
-        : '192k';
+        : '160k';
 
       const rawTune = String(req.body?.tune ?? 'stillimage');
       const tune: VideoTuneOption = ALLOWED_VIDEO_TUNES.includes(
@@ -3169,12 +3170,12 @@ async function startServer() {
         ? (rawFps as VideoFpsOption)
         : 'auto';
 
-      const rawAudioBitrate = String(req.body?.audioBitrate ?? '192k');
+      const rawAudioBitrate = String(req.body?.audioBitrate ?? '160k');
       const audioBitrate: AudioBitrateOption = ALLOWED_AUDIO_BITRATES.includes(
         rawAudioBitrate as AudioBitrateOption
       )
         ? (rawAudioBitrate as AudioBitrateOption)
-        : '192k';
+        : '160k';
 
       const rawTune = String(req.body?.tune ?? 'stillimage');
       const tune: VideoTuneOption = ALLOWED_VIDEO_TUNES.includes(

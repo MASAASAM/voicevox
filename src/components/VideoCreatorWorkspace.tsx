@@ -159,7 +159,7 @@ export function VideoCreatorWorkspace({
   const [preset, setPreset] = useState<VideoPresetOption>('slow');
   const [crf, setCrf] = useState<number>(30);
   const [fps, setFps] = useState<VideoFpsOption>('auto');
-  const [audioBitrate, setAudioBitrate] = useState<AudioBitrateOption>('192k');
+  const [audioBitrate, setAudioBitrate] = useState<AudioBitrateOption>('160k');
   const [tune, setTune] = useState<VideoTuneOption>('stillimage');
   const [faststart, setFaststart] = useState<boolean>(true);
 
@@ -460,7 +460,7 @@ export function VideoCreatorWorkspace({
     setPreset('slow');
     setCrf(30);
     setFps('auto');
-    setAudioBitrate('192k');
+    setAudioBitrate('160k');
     setTune('stillimage');
     setFaststart(true);
   };

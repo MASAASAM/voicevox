@@ -27,7 +27,7 @@ export type VideoPresetOption =
 
 export type VideoFpsOption = 'auto' | '5' | '15' | '24' | '30' | '60';
 
-export type AudioBitrateOption = '96k' | '128k' | '192k' | '256k' | '320k';
+export type AudioBitrateOption = '96k' | '128k' | '160k' | '192k' | '256k' | '320k';
 
 export type VideoTuneOption = 'stillimage' | 'none' | 'animation' | 'film';
 
@@ -138,7 +138,8 @@ export const VIDEO_FPS_OPTIONS: { id: VideoFpsOption; label: string }[] = [
 export const AUDIO_BITRATE_OPTIONS: { id: AudioBitrateOption; label: string }[] = [
   { id: '96k', label: '96 kbps（軽量）' },
   { id: '128k', label: '128 kbps' },
-  { id: '192k', label: '192 kbps（標準）' },
+  { id: '160k', label: '160 kbps（標準）' },
+  { id: '192k', label: '192 kbps' },
   { id: '256k', label: '256 kbps（高音質）' },
   { id: '320k', label: '320 kbps（最高音質）' },
 ];
