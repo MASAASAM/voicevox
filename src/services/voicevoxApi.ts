@@ -749,9 +749,100 @@ export async function mergeWavBlobs(blobs: Blob[]): Promise<Blob> {
   }
 }
 
+function float32ToInt16(channel: Float32Array): Int16Array {
+  const out = new Int16Array(channel.length);
+  for (let i = 0; i < channel.length; i++) {
+    const s = Math.max(-1, Math.min(1, channel[i]));
+    out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  return out;
+}
+
+function linearResampleInt16(
+  input: Int16Array,
+  fromRate: number,
+  toRate: number
+): Int16Array {
+  if (input.length === 0 || fromRate === toRate) return input;
+  const ratio = fromRate / toRate;
+  const targetLength = Math.max(1, Math.round(input.length * (toRate / fromRate)));
+  const out = new Int16Array(targetLength);
+  const maxIndex = input.length - 1;
+  for (let i = 0; i < targetLength; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = input[idx];
+    const s1 = idx < maxIndex ? input[idx + 1] : s0;
+    out[i] = Math.round(s0 + (s1 - s0) * frac);
+  }
+  return out;
+}
+
+async function resamplePcmForMpeg1(
+  leftSamples: Int16Array,
+  rightSamples: Int16Array | undefined,
+  fromRate: number,
+  toRate: number
+): Promise<{ left: Int16Array; right?: Int16Array; sampleRate: number }> {
+  const numChannels = rightSamples ? 2 : 1;
+  const targetLength = Math.max(
+    1,
+    Math.round(leftSamples.length * (toRate / fromRate))
+  );
+
+  if (typeof OfflineAudioContext !== 'undefined') {
+    try {
+      const offlineCtx = new OfflineAudioContext(
+        numChannels,
+        targetLength,
+        toRate
+      );
+      const srcBuffer = offlineCtx.createBuffer(
+        numChannels,
+        leftSamples.length,
+        fromRate
+      );
+      const leftFloat = srcBuffer.getChannelData(0);
+      for (let i = 0; i < leftSamples.length; i++) {
+        leftFloat[i] = leftSamples[i] / 0x8000;
+      }
+      if (rightSamples) {
+        const rightFloat = srcBuffer.getChannelData(1);
+        for (let i = 0; i < rightSamples.length; i++) {
+          rightFloat[i] = rightSamples[i] / 0x8000;
+        }
+      }
+      const source = offlineCtx.createBufferSource();
+      source.buffer = srcBuffer;
+      source.connect(offlineCtx.destination);
+      source.start(0);
+      const rendered = await offlineCtx.startRendering();
+      return {
+        left: float32ToInt16(rendered.getChannelData(0)),
+        right:
+          numChannels === 2
+            ? float32ToInt16(rendered.getChannelData(1))
+            : undefined,
+        sampleRate: rendered.sampleRate,
+      };
+    } catch {
+      // Fall back to linear interpolation if OfflineAudioContext fails
+    }
+  }
+
+  return {
+    left: linearResampleInt16(leftSamples, fromRate, toRate),
+    right: rightSamples
+      ? linearResampleInt16(rightSamples, fromRate, toRate)
+      : undefined,
+    sampleRate: toRate,
+  };
+}
+
 export async function convertWavBlobToMp3(
   wavBlob: Blob,
-  kbps = 128,
+  kbps = 192,
   onProgress?: (ratio: number) => void
 ): Promise<Blob> {
   const arrayBuffer = await wavBlob.arrayBuffer();
@@ -790,21 +881,29 @@ export async function convertWavBlobToMp3(
       const decoded = await audioCtx.decodeAudioData(arrayBuffer.slice(0));
       sampleRate = decoded.sampleRate;
       numChannels = decoded.numberOfChannels >= 2 ? 2 : 1;
-      const toInt16 = (channel: Float32Array): Int16Array => {
-        const out = new Int16Array(channel.length);
-        for (let i = 0; i < channel.length; i++) {
-          const s = Math.max(-1, Math.min(1, channel[i]));
-          out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-        }
-        return out;
-      };
-      leftSamples = toInt16(decoded.getChannelData(0));
+      leftSamples = float32ToInt16(decoded.getChannelData(0));
       if (numChannels === 2) {
-        rightSamples = toInt16(decoded.getChannelData(1));
+        rightSamples = float32ToInt16(decoded.getChannelData(1));
       }
     } finally {
       await audioCtx.close();
     }
+  }
+
+  // MP3 MPEG-2 (< 32 kHz, e.g. VOICEVOX 24 kHz) caps bitrate at 160 kbps.
+  // Upsample to MPEG-1 (48 kHz / 44.1 kHz) when targeting > 160 kbps (e.g. 192 kbps).
+  if (kbps > 160 && sampleRate < 32000 && leftSamples.length > 0) {
+    const targetRate =
+      sampleRate === 22050 || sampleRate === 11025 ? 44100 : 48000;
+    const resampled = await resamplePcmForMpeg1(
+      leftSamples,
+      rightSamples,
+      sampleRate,
+      targetRate
+    );
+    leftSamples = resampled.left;
+    rightSamples = resampled.right;
+    sampleRate = resampled.sampleRate;
   }
 
   const encoder = new Mp3Encoder(numChannels, sampleRate, kbps);
