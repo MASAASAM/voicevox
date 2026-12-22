@@ -120,7 +120,7 @@ export function ExternalTtsWorkspace({
 
   // Text & output format settings (same defaults as VOICEVOX workspace)
   const [textInput, setTextInput] = useState<string>('');
-  const [audioFormat, setAudioFormat] = useState<AudioFormat>('mp3');
+  const [audioFormat, setAudioFormat] = useState<AudioFormat>('wav');
   const [filenameSeparator, setFilenameSeparator] =
     useState<FilenameSeparator>('_');
   const [loadedFileName, setLoadedFileName] = useState<string | null>(null);

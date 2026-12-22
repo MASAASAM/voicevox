@@ -136,7 +136,7 @@ export default function App() {
   const [textInput, setTextInput] = useState<string>('');
   const [filenameSeparator, setFilenameSeparator] =
     useState<FilenameSeparator>('_');
-  const [audioFormat, setAudioFormat] = useState<AudioFormat>('mp3');
+  const [audioFormat, setAudioFormat] = useState<AudioFormat>('wav');
   const [voiceParams, setVoiceParams] =
     useState<VoiceParams>(DEFAULT_VOICE_PARAMS);
 
