@@ -1554,6 +1554,47 @@ interface ProxyRequestBody {
 
 async function startServer() {
   const app = express();
+
+  const isCloudHosted = Boolean(
+    process.env.K_SERVICE ||
+      process.env.K_REVISION ||
+      process.env.CLOUD_RUN_TIMEOUT_SECONDS
+  );
+  const configuredHost = process.env.HOST?.trim();
+  const bindHost = configuredHost || (isCloudHosted ? '0.0.0.0' : '127.0.0.1');
+  const enforceLocalLoopbackOnly =
+    !isCloudHosted &&
+    (bindHost === '127.0.0.1' || bindHost.toLowerCase() === 'localhost');
+
+  if (enforceLocalLoopbackOnly) {
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      const remoteAddr = req.socket.remoteAddress ?? '';
+      const isLoopbackRemote =
+        remoteAddr === '127.0.0.1' || remoteAddr === '::ffff:127.0.0.1';
+      if (!isLoopbackRemote) {
+        res.status(403).json({
+          error: 'ローカル実行時は 127.0.0.1 からのアクセスのみ許可されています。',
+        });
+        return;
+      }
+
+      const rawHost = (req.headers.host ?? '').trim().toLowerCase();
+      if (rawHost) {
+        const hostWithoutPort = rawHost.startsWith('[')
+          ? rawHost
+          : rawHost.split(':')[0];
+        if (hostWithoutPort !== '127.0.0.1' && hostWithoutPort !== 'localhost') {
+          res.status(403).json({
+            error: '不正な Host ヘッダーです（127.0.0.1 からのみアクセス可能です）。',
+          });
+          return;
+        }
+      }
+
+      next();
+    });
+  }
+
   app.use(express.json({ limit: '5mb' }));
 
   // Secure server-side proxy for HTTPS VOICEVOX tunnel URLs (eliminates browser CORS & PNA blocks)
@@ -5185,8 +5226,9 @@ export class ErrorOverlay extends HTMLElement {}
   }
 
   const port = Number(process.env.PORT) || 3000;
-  const httpServer = app.listen(port, '0.0.0.0', () => {
-    console.log(`VV Studio server listening on http://0.0.0.0:${port}`);
+  const httpServer = app.listen(port, bindHost, () => {
+    const scopeNote = enforceLocalLoopbackOnly ? ' (127.0.0.1 only)' : '';
+    console.log(`VV Studio server listening on http://${bindHost}:${port}${scopeNote}`);
   });
   httpServer.requestTimeout = 0;
   httpServer.timeout = 0;
