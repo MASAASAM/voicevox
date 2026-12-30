@@ -3764,6 +3764,110 @@ async function startServer() {
     return out;
   }
 
+  function getPcmWavDurationSeconds(buf: Buffer): number | null {
+    if (buf.length < 44) return null;
+    if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') {
+      return null;
+    }
+    let offset = 12;
+    let numChannels = 0;
+    let sampleRate = 0;
+    let bitsPerSample = 0;
+    let dataBytes = 0;
+
+    while (offset + 8 <= buf.length) {
+      const chunkId = buf.toString('ascii', offset, offset + 4);
+      const chunkSize = buf.readUInt32LE(offset + 4);
+      const dataStart = offset + 8;
+      const dataEnd = Math.min(buf.length, dataStart + chunkSize);
+
+      if (chunkId === 'fmt ' && dataEnd - dataStart >= 16) {
+        numChannels = buf.readUInt16LE(dataStart + 2);
+        sampleRate = buf.readUInt32LE(dataStart + 4);
+        bitsPerSample = buf.readUInt16LE(dataStart + 14);
+      } else if (chunkId === 'data') {
+        dataBytes = Math.max(0, dataEnd - dataStart);
+      }
+      offset = dataStart + chunkSize + (chunkSize % 2);
+    }
+
+    const bytesPerFrame = (numChannels * bitsPerSample) / 8;
+    if (bytesPerFrame <= 0 || sampleRate <= 0 || dataBytes <= 0) {
+      return null;
+    }
+    return dataBytes / (bytesPerFrame * sampleRate);
+  }
+
+  interface BatchAudioResultEntry {
+    tmpDir: string;
+    filePath: string;
+    size: number;
+    timer: ReturnType<typeof setTimeout>;
+  }
+
+  const batchAudioResults = new Map<string, BatchAudioResultEntry>();
+
+  async function registerBatchAudioResult(wavBuffer: Buffer): Promise<string> {
+    const id = crypto.randomUUID();
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vv-batch-wav-'));
+    const filePath = path.join(tmpDir, 'merged.wav');
+    await fs.writeFile(filePath, wavBuffer);
+
+    const timer = setTimeout(() => {
+      const entry = batchAudioResults.get(id);
+      if (entry) {
+        batchAudioResults.delete(id);
+        void fs.rm(entry.tmpDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }, 10 * 60 * 1000);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+
+    batchAudioResults.set(id, {
+      tmpDir,
+      filePath,
+      size: wavBuffer.length,
+      timer,
+    });
+    return id;
+  }
+
+  app.get('/api/tts/batch-result/:id', (req: Request, res: Response) => {
+    const id = String(req.params.id ?? '').trim();
+    if (!/^[0-9a-f-]{36}$/i.test(id)) {
+      res.status(400).json({ error: '不正なバッチ結果 ID です。' });
+      return;
+    }
+    const entry = batchAudioResults.get(id);
+    if (!entry) {
+      res.status(404).json({ error: '生成済み音声が見つからないか、有効期限が切れています。' });
+      return;
+    }
+    batchAudioResults.delete(id);
+    clearTimeout(entry.timer);
+
+    const cleanup = () => {
+      void fs.rm(entry.tmpDir, { recursive: true, force: true }).catch(() => {});
+    };
+
+    res.setHeader('Content-Type', 'audio/wav');
+    res.setHeader('Content-Length', String(entry.size));
+    res.setHeader('Cache-Control', 'no-store');
+    const stream = createReadStream(entry.filePath);
+    stream.on('error', () => {
+      cleanup();
+      if (!res.headersSent) {
+        res.status(500).json({ error: '生成済み音声の読み込みに失敗しました。' });
+      } else {
+        res.end();
+      }
+    });
+    res.on('close', cleanup);
+    res.on('finish', cleanup);
+    stream.pipe(res);
+  });
+
   function resolveWindowsPowerShellExe(): string {
     if (process.platform === 'win32' && process.arch === 'ia32' && process.env.PROCESSOR_ARCHITEW6432) {
       const sysRoot = process.env.SystemRoot || 'C:\\Windows';
@@ -4560,6 +4664,272 @@ try {
     }
   });
 
+  // High-speed CeVIO AI batch synthesis: ONE PowerShell + ONE COM session for all lines
+  // while outputting per-line WAVs to preserve exact SRT timestamp accuracy.
+  app.post('/api/cevio/local/synthesize-batch', async (req: Request, res: Response) => {
+    if (process.platform !== 'win32') {
+      res.status(400).json({
+        error:
+          'CeVIO AI の直接 COM 実行は Windows 環境のみ対応しています。ブリッジ URL / トンネル URL 経由で接続してください。',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawLines = Array.isArray(body.lines) ? body.lines : [];
+    const lines = rawLines
+      .filter((item): item is string => typeof item === 'string')
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    const cast = typeof body.cast === 'string' ? body.cast.trim() : '';
+
+    if (lines.length === 0) {
+      res.status(400).json({ error: '読み上げるテキスト行が指定されていません。' });
+      return;
+    }
+    if (!cast) {
+      res.status(400).json({ error: '話者（キャスト）が指定されていません。' });
+      return;
+    }
+
+    const styleName = typeof body.styleName === 'string' ? body.styleName.trim() : '';
+    const styleValue = Math.round(clampNum(body.styleValue, 0, 100, 100));
+    const speed = Math.round(clampNum(body.speed, 0, 100, 50));
+    const tone = Math.round(clampNum(body.tone, 0, 100, 50));
+    const toneScale = Math.round(clampNum(body.toneScale, 0, 100, 50));
+    const alpha = Math.round(clampNum(body.alpha, 0, 100, 50));
+    const volume = Math.round(clampNum(body.volume, 0, 100, 50));
+
+    const outDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vv-cevio-batch-'));
+    const progressPath = path.join(outDir, 'progress.txt');
+
+    const linePlans = lines.map((lineText, lineIdx) => {
+      const chunks = splitTextForCevioServer(lineText, 180);
+      const outFiles = chunks.map((_, chunkIdx) =>
+        path.join(outDir, `line_${lineIdx}_chunk_${chunkIdx}.wav`)
+      );
+      return { lineIdx, text: lineText, chunks, outFiles };
+    });
+
+    const psScript = `
+param([string]$PayloadPath, [string]$OutPath)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+
+${CEVIO_POWERSHELL_HELPERS}
+
+$ctxObj = $null
+try {
+  $cfg = Get-Content -Path $PayloadPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  $stagePath = [string]$cfg.stagePath
+  $progressPath = [string]$cfg.progressPath
+  $ctxObj = Open-CevioContext $stagePath
+  $talker = $ctxObj.Talker
+
+  $targetCast = [string]$cfg.cast
+  Set-CevioStage $stagePath "Cast 設定 ($targetCast)"
+  try {
+    $talker.Cast = $targetCast
+  } catch {
+    $availNames = New-Object System.Collections.Generic.List[string]
+    $availableCasts = $talker.AvailableCasts
+    if ($null -ne $availableCasts) {
+      if ($availableCasts -is [System.Array]) {
+        foreach ($a in $availableCasts) { $availNames.Add([string]$a) }
+      } else {
+        $cnt = [int]$availableCasts.Length
+        for ($i = 0; $i -lt $cnt; $i++) { $availNames.Add([string]$availableCasts.At($i)) }
+      }
+    }
+    $availText = [string]::Join(", ", $availNames)
+    throw "キャスト「$targetCast」を設定できませんでした ($($ctxObj.Mode) / 利用可能キャスト: [$availText]): $($_.Exception.Message)"
+  }
+
+  Set-CevioStage $stagePath "音声パラメータ設定"
+  $talker.Speed = [uint32]$cfg.speed
+  $talker.Tone = [uint32]$cfg.tone
+  $talker.ToneScale = [uint32]$cfg.toneScale
+  $talker.Alpha = [uint32]$cfg.alpha
+  $talker.Volume = [uint32]$cfg.volume
+
+  if ($cfg.styleName -and $cfg.styleName -ne "__default__") {
+    Set-CevioStage $stagePath "感情スタイル設定 ($($cfg.styleName))"
+    $components = $talker.Components
+    if ($null -ne $components) {
+      if ($components -is [System.Array]) {
+        foreach ($comp in $components) {
+          if ([string]$comp.Name -eq [string]$cfg.styleName) {
+            $comp.Value = [uint32]$cfg.styleValue
+          } else {
+            $comp.Value = [uint32]0
+          }
+        }
+      } else {
+        $compCount = [int]$components.Length
+        for ($j = 0; $j -lt $compCount; $j++) {
+          $comp = $components.At($j)
+          if ([string]$comp.Name -eq [string]$cfg.styleName) {
+            $comp.Value = [uint32]$cfg.styleValue
+          } else {
+            $comp.Value = [uint32]0
+          }
+        }
+      }
+    }
+  }
+
+  $enc = New-Object System.Text.UTF8Encoding($false)
+  $plans = @($cfg.linePlans)
+  $totalLines = $plans.Count
+  for ($li = 0; $li -lt $totalLines; $li++) {
+    $plan = $plans[$li]
+    $chunkList = @($plan.chunks)
+    $outFileList = @($plan.outFiles)
+    for ($ci = 0; $ci -lt $chunkList.Count; $ci++) {
+      $chunkText = [string]$chunkList[$ci]
+      $outFile = [string]$outFileList[$ci]
+      Set-CevioStage $stagePath "一括合成 行 $($li + 1)/$totalLines (チャンク $($ci + 1)/$($chunkList.Count))"
+      $ok = $talker.OutputWaveToFile($chunkText, $outFile)
+      if (-not $ok) {
+        throw "CeVIO AI OutputWaveToFile が false を返しました (行 $($li + 1)/$totalLines)。"
+      }
+    }
+    try { [System.IO.File]::WriteAllText($progressPath, [string]($li + 1), $enc) } catch {}
+  }
+
+  Set-CevioStage $stagePath "完了"
+  Write-Utf8JsonFile $OutPath @{ ok = $true }
+} catch {
+  $msg = $_.Exception.Message
+  if ($_.Exception.InnerException) {
+    $msg = "$msg ($($_.Exception.InnerException.Message))"
+  }
+  Write-Utf8JsonFile $OutPath @{ ok = $false; error = $msg }
+} finally {
+  Close-CevioContext $ctxObj
+}
+`;
+
+    req.setTimeout(0);
+    res.setTimeout(0);
+    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const writeEvent = (payload: Record<string, unknown>) => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(`${JSON.stringify(payload)}\n`);
+      }
+    };
+
+    const abortController = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableFinished) {
+        abortController.abort();
+      }
+    };
+    res.on('close', onClientClose);
+
+    let lastReported = 0;
+    const progressTimer = setInterval(() => {
+      if (abortController.signal.aborted) return;
+      void fs
+        .readFile(progressPath, 'utf8')
+        .then((raw) => {
+          const current = Number.parseInt(raw.trim(), 10);
+          if (Number.isFinite(current) && current > lastReported) {
+            lastReported = Math.min(lines.length, current);
+            writeEvent({ type: 'progress', current: lastReported, total: lines.length });
+          }
+        })
+        .catch(() => {});
+    }, 120);
+
+    try {
+      writeEvent({ type: 'progress', current: 0, total: lines.length });
+
+      const { jsonText } = await enqueueCevioLocalTask(
+        () =>
+          runWindowsPowerShellScript(
+            psScript,
+            {
+              cast,
+              styleName,
+              styleValue,
+              speed,
+              tone,
+              toneScale,
+              alpha,
+              volume,
+              progressPath,
+              linePlans: linePlans.map((p) => ({
+                chunks: p.chunks,
+                outFiles: p.outFiles,
+              })),
+            },
+            { signal: abortController.signal, timeoutMs: 0 }
+          ),
+        abortController.signal
+      );
+
+      clearInterval(progressTimer);
+
+      const parsed = JSON.parse(jsonText) as { ok?: boolean; error?: string };
+      if (parsed.ok === false) {
+        writeEvent({
+          type: 'error',
+          error: `CeVIO AI での一括音声合成に失敗しました: ${parsed.error || '不明なエラー'}`,
+        });
+        res.end();
+        return;
+      }
+
+      if (lastReported < lines.length) {
+        writeEvent({ type: 'progress', current: lines.length, total: lines.length });
+      }
+
+      const lineWavBuffers: Buffer[] = [];
+      const lineDurations: { text: string; durationSec: number }[] = [];
+
+      for (const plan of linePlans) {
+        const chunkBufs = await Promise.all(plan.outFiles.map((f) => fs.readFile(f)));
+        const lineWav = concatPcmWavBuffers(chunkBufs);
+        const exactDur =
+          getPcmWavDurationSeconds(lineWav) ?? Math.max(0.5, plan.text.length * 0.16);
+        lineWavBuffers.push(lineWav);
+        lineDurations.push({ text: plan.text, durationSec: exactDur });
+      }
+
+      const mergedWav = concatPcmWavBuffers(lineWavBuffers);
+      const totalDurationSec =
+        getPcmWavDurationSeconds(mergedWav) ??
+        lineDurations.reduce((sum, item) => sum + item.durationSec, 0);
+      const resultId = await registerBatchAudioResult(mergedWav);
+
+      writeEvent({
+        type: 'done',
+        resultId,
+        lineDurations,
+        totalDurationSec,
+      });
+      res.end();
+    } catch (err) {
+      clearInterval(progressTimer);
+      if (!abortController.signal.aborted && !res.writableEnded) {
+        writeEvent({
+          type: 'error',
+          error: formatPowerShellFailure('CeVIO AI での一括音声合成に失敗しました', err),
+        });
+        res.end();
+      }
+    } finally {
+      clearInterval(progressTimer);
+      res.off('close', onClientClose);
+      await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
   // --- VoiSona Talk REST API integration (default http://127.0.0.1:32766/api/talk/v1/) ---
 
   const DEFAULT_VOISONA_BASE_URL = 'http://127.0.0.1:32766';
@@ -5055,7 +5425,7 @@ try {
             throw new Error('VoiSona Talk 側で音声合成タスクがキャンセルされました。');
           }
 
-          await sleepAbortable(120);
+          await sleepAbortable(60);
 
           const pollRes = await fetch(statusUrl, {
             method: 'GET',
@@ -5145,6 +5515,418 @@ try {
             ? err.message
             : 'VoiSona Talk での音声合成に失敗しました。';
         res.status(502).json({ error: message });
+      }
+    } finally {
+      res.off('close', onClientClose);
+      if (outDir) {
+        await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  });
+
+  // High-speed VoiSona Talk batch synthesis: pipelines chunks into VoiSona's async queue
+  // with a sliding window while measuring exact per-line WAV duration for SRT accuracy.
+  app.post('/api/voisona/synthesize-batch', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawLines = Array.isArray(body.lines) ? body.lines : [];
+    const lines = rawLines
+      .filter((item): item is string => typeof item === 'string')
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    const voiceName = typeof body.voiceName === 'string' ? body.voiceName.trim() : '';
+    const voiceVersion = typeof body.voiceVersion === 'string' ? body.voiceVersion.trim() : '';
+    const language =
+      typeof body.language === 'string' && body.language.trim()
+        ? body.language.trim()
+        : 'ja_JP';
+
+    if (lines.length === 0) {
+      res.status(400).json({ error: '読み上げるテキスト行が指定されていません。' });
+      return;
+    }
+    if (!voiceName) {
+      res.status(400).json({ error: 'ボイスが指定されていません。' });
+      return;
+    }
+
+    let target: { origin: string; isLocal: boolean };
+    try {
+      target = await resolveVoiSonaBaseUrl(body.baseUrl);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '接続先 URL が不正です。';
+      res.status(400).json({ error: message });
+      return;
+    }
+
+    const params =
+      body.params && typeof body.params === 'object'
+        ? (body.params as Record<string, unknown>)
+        : {};
+    const speed = clampNum(params.speed, 0.5, 2.0, 1.0);
+    const pitch = clampNum(params.pitch, -12, 12, 0.0);
+    const intonation = clampNum(params.intonation, 0.0, 2.0, 1.0);
+    const alp = clampNum(params.alp, -1.0, 1.0, 0.0);
+    const huskiness = clampNum(params.huskiness, -20.0, 20.0, 0.0);
+    const volume = clampNum(params.volume, -8.0, 8.0, 0.0);
+    const styleValue = clampNum(params.styleValue, 0.0, 1.0, 1.0);
+
+    const styleIndexRaw = body.styleIndex;
+    const styleIndex =
+      typeof styleIndexRaw === 'number' && Number.isInteger(styleIndexRaw) && styleIndexRaw >= 0
+        ? styleIndexRaw
+        : null;
+    const styleCountRaw = body.styleCount;
+    const styleCount =
+      typeof styleCountRaw === 'number' && Number.isInteger(styleCountRaw) && styleCountRaw > 0
+        ? styleCountRaw
+        : 0;
+
+    const globalParameters: Record<string, unknown> = {};
+    if (Math.abs(speed - 1.0) > 1e-4) globalParameters.speed = Number(speed.toFixed(2));
+    if (Math.abs(pitch) > 1e-4) globalParameters.pitch = Number(pitch.toFixed(2));
+    if (Math.abs(intonation - 1.0) > 1e-4) globalParameters.intonation = Number(intonation.toFixed(2));
+    if (Math.abs(alp) > 1e-4) globalParameters.alp = Number(alp.toFixed(2));
+    if (Math.abs(huskiness) > 1e-4) globalParameters.huskiness = Number(huskiness.toFixed(1));
+    if (Math.abs(volume) > 1e-4) globalParameters.volume = Number(volume.toFixed(1));
+
+    if (styleIndex !== null && styleCount > 0 && styleIndex < styleCount) {
+      const weights = Array.from({ length: styleCount }, (_, idx) =>
+        idx === styleIndex ? Math.max(0.01, Number(styleValue.toFixed(2))) : 0.0
+      );
+      globalParameters.style_weights = weights;
+    }
+
+    const headers = buildVoiSonaHeaders(
+      body.username,
+      body.password,
+      'application/json, audio/wav'
+    );
+
+    interface VoiSonaBatchChunkTask {
+      taskIdx: number;
+      lineIdx: number;
+      chunkIdx: number;
+      text: string;
+    }
+
+    const lineChunkCounts: number[] = [];
+    const chunkTasks: VoiSonaBatchChunkTask[] = [];
+    lines.forEach((lineText, lineIdx) => {
+      const chunks = splitTextForCevioServer(lineText, 180);
+      lineChunkCounts.push(chunks.length);
+      chunks.forEach((chunkText, chunkIdx) => {
+        chunkTasks.push({
+          taskIdx: chunkTasks.length,
+          lineIdx,
+          chunkIdx,
+          text: chunkText,
+        });
+      });
+    });
+
+    req.setTimeout(0);
+    res.setTimeout(0);
+    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const writeEvent = (payload: Record<string, unknown>) => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(`${JSON.stringify(payload)}\n`);
+      }
+    };
+
+    const abortController = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableFinished) {
+        abortController.abort();
+      }
+    };
+    res.on('close', onClientClose);
+
+    const outDir = target.isLocal
+      ? await fs.mkdtemp(path.join(os.tmpdir(), 'vv-voisona-batch-'))
+      : null;
+
+    const sleepAbortable = (ms: number, signal: AbortSignal) =>
+      new Promise<void>((resolve, reject) => {
+        if (signal.aborted) {
+          reject(new Error('処理がキャンセルされました。'));
+          return;
+        }
+        const t = setTimeout(() => {
+          signal.removeEventListener('abort', onAb);
+          resolve();
+        }, ms);
+        const onAb = () => {
+          clearTimeout(t);
+          reject(new Error('処理がキャンセルされました。'));
+        };
+        signal.addEventListener('abort', onAb, { once: true });
+      });
+
+    const synthesizeChunkTask = async (
+      task: VoiSonaBatchChunkTask,
+      signal: AbortSignal
+    ): Promise<Buffer> => {
+      const synthEndpoint = `${target.origin}/api/talk/v1/speech-syntheses`;
+      const chunkFilePath = outDir
+        ? path.join(outDir, `line_${task.lineIdx}_chunk_${task.chunkIdx}.wav`)
+        : null;
+
+      const payload: Record<string, unknown> = {
+        text: task.text,
+        language,
+        voice_name: voiceName,
+        force_enqueue: true,
+      };
+      if (voiceVersion) {
+        payload.voice_version = voiceVersion;
+      }
+      if (Object.keys(globalParameters).length > 0) {
+        payload.global_parameters = globalParameters;
+      }
+      if (target.isLocal && chunkFilePath) {
+        payload.destination = 'file';
+        payload.output_file_path = chunkFilePath;
+        payload.can_overwrite_file = true;
+      } else {
+        payload.destination = 'memory';
+      }
+
+      const postRes = await fetch(synthEndpoint, {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+        redirect: 'error',
+        signal,
+      });
+
+      if (!postRes.ok) {
+        const errText = await postRes.text().catch(() => '');
+        if (!target.isLocal && (postRes.status === 400 || postRes.status === 422)) {
+          throw new Error(
+            `リモート接続先の VoiSona Talk が直接 WAV 取得に対応していない可能性があります（ローカル実行または VoiSona Talk v1.3.7 以降をご利用ください）。詳細: ${errText.slice(0, 200)}`
+          );
+        }
+        throw new Error(formatVoiSonaHttpError(postRes.status, errText, target.origin));
+      }
+
+      const postContentType = (postRes.headers.get('content-type') || '').toLowerCase();
+      if (postContentType.includes('audio/')) {
+        return Buffer.from(await postRes.arrayBuffer());
+      }
+
+      const postData = (await postRes.json().catch(() => ({}))) as Record<string, unknown>;
+      const uuid = typeof postData.uuid === 'string' ? postData.uuid : '';
+      if (!uuid) {
+        if (chunkFilePath && existsSync(chunkFilePath)) {
+          return await fs.readFile(chunkFilePath);
+        }
+        throw new Error('VoiSona Talk API から合成タスク ID（uuid）を取得できませんでした。');
+      }
+
+      const statusUrl = `${synthEndpoint}/${encodeURIComponent(uuid)}`;
+      let finalTaskData: Record<string, unknown> = postData;
+      let pollCount = 0;
+
+      try {
+        while (true) {
+          if (signal.aborted) {
+            throw new Error('処理がキャンセルされました。');
+          }
+
+          const stateRaw = String(finalTaskData.state ?? '').toLowerCase();
+          if (stateRaw === 'succeeded' || stateRaw === 'completed' || stateRaw === 'done') {
+            break;
+          }
+          if (stateRaw === 'failed' || stateRaw === 'error') {
+            const errDetail =
+              typeof finalTaskData.error === 'string'
+                ? finalTaskData.error
+                : typeof finalTaskData.message === 'string'
+                  ? finalTaskData.message
+                  : JSON.stringify(finalTaskData).slice(0, 200);
+            throw new Error(`VoiSona Talk の音声合成タスクが失敗しました: ${errDetail}`);
+          }
+          if (stateRaw === 'canceled' || stateRaw === 'cancelled') {
+            throw new Error('VoiSona Talk 側で音声合成タスクがキャンセルされました。');
+          }
+
+          pollCount += 1;
+          await sleepAbortable(pollCount <= 10 ? 50 : 90, signal);
+
+          const pollRes = await fetch(statusUrl, {
+            method: 'GET',
+            headers,
+            redirect: 'error',
+            signal,
+          });
+          if (!pollRes.ok) {
+            const errText = await pollRes.text().catch(() => '');
+            throw new Error(formatVoiSonaHttpError(pollRes.status, errText, target.origin));
+          }
+          const pollCt = (pollRes.headers.get('content-type') || '').toLowerCase();
+          if (pollCt.includes('audio/')) {
+            return Buffer.from(await pollRes.arrayBuffer());
+          }
+          finalTaskData = (await pollRes.json().catch(() => ({}))) as Record<string, unknown>;
+        }
+
+        if (target.isLocal && chunkFilePath) {
+          for (let attempt = 0; attempt < 20; attempt++) {
+            if (existsSync(chunkFilePath)) {
+              const buf = await fs.readFile(chunkFilePath);
+              if (buf.length >= 44) return buf;
+            }
+            await sleepAbortable(40, signal);
+          }
+          throw new Error(
+            `VoiSona Talk の WAV 出力ファイルが見つかりませんでした (${chunkFilePath})。`
+          );
+        }
+
+        const base64Audio =
+          typeof finalTaskData.wav === 'string'
+            ? finalTaskData.wav
+            : typeof finalTaskData.audio_data === 'string'
+              ? finalTaskData.audio_data
+              : typeof finalTaskData.audio === 'string'
+                ? finalTaskData.audio
+                : null;
+        if (base64Audio) {
+          return Buffer.from(base64Audio, 'base64');
+        }
+
+        for (const suffix of ['/wav', '/audio']) {
+          const wavRes = await fetch(`${statusUrl}${suffix}`, {
+            method: 'GET',
+            headers: buildVoiSonaHeaders(
+              body.username,
+              body.password,
+              'audio/wav, application/octet-stream'
+            ),
+            redirect: 'error',
+            signal,
+          });
+          if (wavRes.ok) {
+            return Buffer.from(await wavRes.arrayBuffer());
+          }
+        }
+
+        throw new Error(
+          'リモート接続先から WAV データを取得できませんでした。ローカル PC 上で VV Studio を起動して接続してください。'
+        );
+      } finally {
+        void fetch(statusUrl, {
+          method: 'DELETE',
+          headers,
+          redirect: 'error',
+        }).catch(() => {});
+      }
+    };
+
+    try {
+      writeEvent({ type: 'progress', current: 0, total: lines.length });
+
+      const chunkBuffers = await enqueueVoiSonaTask(async () => {
+        const results = new Array<Buffer>(chunkTasks.length);
+        const completedChunksPerLine = new Array<number>(lines.length).fill(0);
+        let completedLines = 0;
+        let nextTaskIdx = 0;
+        let firstError: unknown = null;
+
+        const batchAbort = new AbortController();
+        const onParentAbort = () => batchAbort.abort();
+        abortController.signal.addEventListener('abort', onParentAbort, { once: true });
+
+        const concurrency = Math.min(4, chunkTasks.length);
+        const runWorker = async () => {
+          while (true) {
+            if (batchAbort.signal.aborted) return;
+            const idx = nextTaskIdx++;
+            if (idx >= chunkTasks.length) return;
+            const task = chunkTasks[idx];
+            try {
+              const buf = await synthesizeChunkTask(task, batchAbort.signal);
+              results[task.taskIdx] = buf;
+              completedChunksPerLine[task.lineIdx] += 1;
+              if (completedChunksPerLine[task.lineIdx] === lineChunkCounts[task.lineIdx]) {
+                completedLines += 1;
+                if (!batchAbort.signal.aborted) {
+                  writeEvent({
+                    type: 'progress',
+                    current: completedLines,
+                    total: lines.length,
+                  });
+                }
+              }
+            } catch (err) {
+              if (!firstError && !abortController.signal.aborted) {
+                firstError = err;
+              }
+              batchAbort.abort();
+              return;
+            }
+          }
+        };
+
+        try {
+          await Promise.all(
+            Array.from({ length: concurrency }, () => runWorker())
+          );
+        } finally {
+          abortController.signal.removeEventListener('abort', onParentAbort);
+        }
+
+        if (abortController.signal.aborted) {
+          throw new Error('処理がキャンセルされました。');
+        }
+        if (firstError) {
+          throw firstError;
+        }
+        return results;
+      }, abortController.signal);
+
+      const lineWavBuffers: Buffer[] = [];
+      const lineDurations: { text: string; durationSec: number }[] = [];
+      let cursor = 0;
+      for (let li = 0; li < lines.length; li++) {
+        const count = lineChunkCounts[li];
+        const slice = chunkBuffers.slice(cursor, cursor + count);
+        cursor += count;
+        const lineWav = concatPcmWavBuffers(slice);
+        const exactDur =
+          getPcmWavDurationSeconds(lineWav) ?? Math.max(0.5, lines[li].length * 0.16);
+        lineWavBuffers.push(lineWav);
+        lineDurations.push({ text: lines[li], durationSec: exactDur });
+      }
+
+      const mergedWav = concatPcmWavBuffers(lineWavBuffers);
+      const totalDurationSec =
+        getPcmWavDurationSeconds(mergedWav) ??
+        lineDurations.reduce((sum, item) => sum + item.durationSec, 0);
+      const resultId = await registerBatchAudioResult(mergedWav);
+
+      writeEvent({
+        type: 'done',
+        resultId,
+        lineDurations,
+        totalDurationSec,
+      });
+      res.end();
+    } catch (err) {
+      if (!abortController.signal.aborted && !res.writableEnded) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'VoiSona Talk での一括音声合成に失敗しました。';
+        writeEvent({ type: 'error', error: message });
+        res.end();
       }
     } finally {
       res.off('close', onClientClose);

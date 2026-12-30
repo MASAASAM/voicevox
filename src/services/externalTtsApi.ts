@@ -502,6 +502,140 @@ export async function synthesizeCevioSpeech(
   return blobs.length === 1 ? blobs[0] : await mergeWavBlobs(blobs);
 }
 
+export interface SynthesizeCevioBatchResult {
+  wavBlob: Blob;
+  lineDurations: { text: string; durationSec: number }[];
+  totalDurationSec: number;
+}
+
+export async function synthesizeCevioBatchLocal(
+  payload: {
+    lines: string[];
+    cast: string;
+    styleName: string;
+    params: CevioVoiceParams;
+  },
+  onProgress?: (current: number, total: number) => void,
+  signal?: AbortSignal
+): Promise<SynthesizeCevioBatchResult> {
+  const res = await fetch('/api/cevio/local/synthesize-batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      lines: payload.lines,
+      cast: payload.cast,
+      styleName: payload.styleName,
+      styleValue: payload.params.styleValue,
+      speed: payload.params.speed,
+      tone: payload.params.tone,
+      toneScale: payload.params.toneScale,
+      alpha: payload.params.alpha,
+      volume: payload.params.volume,
+    }),
+    signal,
+  });
+
+  if (!res.ok) {
+    throw new Error(
+      await extractJsonError(res, 'CeVIO AI 一括音声合成に失敗しました')
+    );
+  }
+
+  const reader = res.body?.getReader();
+  if (!reader) {
+    throw new Error('サーバーからの一括音声合成ストリームを読み込めませんでした。');
+  }
+
+  type BatchDonePayload = {
+    resultId: string;
+    lineDurations: { text: string; durationSec: number }[];
+    totalDurationSec: number;
+  };
+
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let donePayload: BatchDonePayload | null = null;
+
+  const processLine = (rawLine: string): BatchDonePayload | null => {
+    const trimmed = rawLine.trim();
+    if (!trimmed) return null;
+    let ev: Record<string, unknown>;
+    try {
+      ev = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+    if (ev.type === 'progress') {
+      const current = Number(ev.current ?? 0);
+      const total = Number(ev.total ?? payload.lines.length);
+      if (Number.isFinite(current) && Number.isFinite(total)) {
+        onProgress?.(current, total);
+      }
+      return null;
+    }
+    if (ev.type === 'error') {
+      throw new Error(
+        typeof ev.error === 'string' && ev.error
+          ? ev.error
+          : 'CeVIO AI 一括音声合成に失敗しました。'
+      );
+    }
+    if (ev.type === 'done' && typeof ev.resultId === 'string') {
+      return {
+        resultId: ev.resultId,
+        lineDurations: Array.isArray(ev.lineDurations)
+          ? (ev.lineDurations as { text: string; durationSec: number }[])
+          : [],
+        totalDurationSec:
+          typeof ev.totalDurationSec === 'number' ? ev.totalDurationSec : 0,
+      };
+    }
+    return null;
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buffer += decoder.decode(value, { stream: !done });
+        const parts = buffer.split('\n');
+        buffer = parts.pop() ?? '';
+        for (const part of parts) {
+          const parsedDone = processLine(part);
+          if (parsedDone) donePayload = parsedDone;
+        }
+      }
+      if (done) break;
+    }
+    if (buffer.trim()) {
+      const parsedDone = processLine(buffer);
+      if (parsedDone) donePayload = parsedDone;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (!donePayload) {
+    throw new Error('CeVIO AI 一括音声合成の結果を受け取れませんでした。');
+  }
+
+  const audioRes = await fetch(
+    `/api/tts/batch-result/${encodeURIComponent(donePayload.resultId)}`,
+    { cache: 'no-store', signal }
+  );
+  if (!audioRes.ok) {
+    throw new Error(
+      await extractJsonError(audioRes, '生成済み結合音声の取得に失敗しました')
+    );
+  }
+  const wavBlob = await audioRes.blob();
+  return {
+    wavBlob,
+    lineDurations: donePayload.lineDurations,
+    totalDurationSec: donePayload.totalDurationSec,
+  };
+}
+
 export function downloadCevioBridgeScript(allowedOrigin: string): void {
   const safeOrigin = allowedOrigin.replace(/['"`\\]/g, '');
 

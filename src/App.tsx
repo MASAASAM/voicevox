@@ -900,60 +900,96 @@ export default function App() {
         : 1.0;
 
     try {
-      const blobs: Blob[] = [];
-      const lineTimings: { text: string; durationSec: number }[] = [];
-      let totalDurationSec = 0;
+      const blobs = new Array<Blob>(lines.length);
+      const lineTimings = new Array<{ text: string; durationSec: number }>(
+        lines.length
+      );
       let lastReceivedAt = new Date();
+      let nextIndex = 0;
+      let completedCount = 0;
+      let firstError: unknown = null;
 
-      for (let i = 0; i < lines.length; i++) {
-        if (controller.signal.aborted) {
-          updateMergedJob({ status: 'cancelled' });
-          return;
+      const workerAbort = new AbortController();
+      const onParentAbort = () => workerAbort.abort();
+      controller.signal.addEventListener('abort', onParentAbort, { once: true });
+
+      updateMergedJob({ status: 'synthesizing' });
+
+      const concurrency = Math.min(3, lines.length);
+      const runWorker = async () => {
+        while (true) {
+          if (workerAbort.signal.aborted) return;
+          const i = nextIndex++;
+          if (i >= lines.length) return;
+
+          const assigned = activeSlots[i % activeSlots.length];
+          try {
+            const query = await createAudioQuery(
+              baseUrl,
+              resolvedEndpoints.audioQueryPath,
+              lines[i],
+              assigned.style.id,
+              workerAbort.signal
+            );
+
+            const synthesisPayload = {
+              ...query,
+              speedScale: voiceParams.speedScale,
+              pitchScale: voiceParams.pitchScale,
+              intonationScale: voiceParams.intonationScale,
+              volumeScale: voiceParams.volumeScale,
+              prePhonemeLength: safePreSilence,
+              postPhonemeLength: safePostSilence,
+            };
+
+            const { blob, receivedAt } = await synthesizeAudio(
+              baseUrl,
+              resolvedEndpoints.synthesisPath,
+              synthesisPayload,
+              assigned.style.id,
+              workerAbort.signal
+            );
+
+            const lineDurationSec = await getWavBlobDurationSeconds(blob);
+            blobs[i] = blob;
+            lineTimings[i] = { text: lines[i], durationSec: lineDurationSec };
+            if (receivedAt > lastReceivedAt) {
+              lastReceivedAt = receivedAt;
+            }
+            completedCount += 1;
+            if (!workerAbort.signal.aborted) {
+              setGenerationProgress({ current: completedCount, total: lines.length });
+            }
+          } catch (err) {
+            if (!firstError && !controller.signal.aborted) {
+              firstError = err;
+            }
+            workerAbort.abort();
+            return;
+          }
         }
+      };
 
-        const assigned = activeSlots[i % activeSlots.length];
-        setGenerationProgress({ current: i + 1, total: lines.length });
-
-        updateMergedJob({ status: 'querying' });
-        const query = await createAudioQuery(
-          baseUrl,
-          resolvedEndpoints.audioQueryPath,
-          lines[i],
-          assigned.style.id,
-          controller.signal
+      try {
+        await Promise.all(
+          Array.from({ length: concurrency }, () => runWorker())
         );
-
-        const synthesisPayload = {
-          ...query,
-          speedScale: voiceParams.speedScale,
-          pitchScale: voiceParams.pitchScale,
-          intonationScale: voiceParams.intonationScale,
-          volumeScale: voiceParams.volumeScale,
-          prePhonemeLength: safePreSilence,
-          postPhonemeLength: safePostSilence,
-        };
-
-        updateMergedJob({ status: 'synthesizing' });
-        const { blob, receivedAt } = await synthesizeAudio(
-          baseUrl,
-          resolvedEndpoints.synthesisPath,
-          synthesisPayload,
-          assigned.style.id,
-          controller.signal
-        );
-
-        const lineDurationSec = await getWavBlobDurationSeconds(blob);
-        lineTimings.push({ text: lines[i], durationSec: lineDurationSec });
-        totalDurationSec += lineDurationSec;
-
-        blobs.push(blob);
-        lastReceivedAt = receivedAt;
+      } finally {
+        controller.signal.removeEventListener('abort', onParentAbort);
       }
 
       if (controller.signal.aborted) {
         updateMergedJob({ status: 'cancelled' });
         return;
       }
+      if (firstError) {
+        throw firstError;
+      }
+
+      const totalDurationSec = lineTimings.reduce(
+        (sum, item) => sum + item.durationSec,
+        0
+      );
 
       const mergedWavBlob = await mergeWavBlobs(blobs);
       const outputBlob =

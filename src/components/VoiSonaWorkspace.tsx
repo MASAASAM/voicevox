@@ -43,7 +43,6 @@ import {
   buildSrtFromLineDurations,
   convertWavBlobToMp3,
   getWavBlobDurationSeconds,
-  mergeWavBlobs,
   triggerBrowserDownload,
 } from '../services/voicevoxApi';
 import {
@@ -54,6 +53,7 @@ import {
   fetchVoiSonaPriorityConfig,
   fetchVoiSonaServerConfig,
   fetchVoiSonaVoices,
+  synthesizeVoiSonaBatch,
   synthesizeVoiSonaSpeech,
   type VoiSonaConnectionConfig,
   type VoiSonaVoice,
@@ -656,27 +656,29 @@ export function VoiSonaWorkspace({ onSendToVideo }: VoiSonaWorkspaceProps) {
     };
 
     try {
-      const wavBlobs: Blob[] = [];
-      const lineDurations: { text: string; durationSec: number }[] = [];
+      const batchResult = await synthesizeVoiSonaBatch(
+        currentConfig,
+        {
+          lines: nonEmptyLines,
+          voiceName: selectedVoice.voiceName,
+          voiceVersion: selectedVoice.voiceVersion,
+          language: selectedVoice.defaultLanguage,
+          styleIndex: selectedStyleObj ? selectedStyleObj.index : null,
+          styleCount: selectedVoice.styles.length,
+          params: voiceParams,
+        },
+        (current, total) => {
+          if (!controller.signal.aborted) {
+            setGenerationProgress({ current, total });
+          }
+        },
+        controller.signal
+      );
 
-      for (let i = 0; i < nonEmptyLines.length; i++) {
-        if (controller.signal.aborted) {
-          throw new DOMException('Aborted', 'AbortError');
-        }
-        const lineText = nonEmptyLines[i];
-        const wavBlob = await synthesizeLineToWav(lineText, controller.signal);
-        const lineDurSec = await getWavBlobDurationSeconds(wavBlob);
-        wavBlobs.push(wavBlob);
-        lineDurations.push({
-          text: lineText,
-          durationSec: lineDurSec ?? Math.max(0.5, lineText.length * 0.16),
-        });
-        setGenerationProgress({ current: i + 1, total: nonEmptyLines.length });
-      }
-
-      const mergedWavBlob = await mergeWavBlobs(wavBlobs);
+      const mergedWavBlob = batchResult.wavBlob;
+      const lineDurations = batchResult.lineDurations;
       const totalDurationSec =
-        (await getWavBlobDurationSeconds(mergedWavBlob)) ??
+        batchResult.totalDurationSec ||
         lineDurations.reduce((sum, item) => sum + item.durationSec, 0);
 
       let outputBlob: Blob = mergedWavBlob;

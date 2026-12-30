@@ -56,6 +56,7 @@ import {
   fetchCevioPriorityConfig,
   fetchCevioSpeakers,
   fetchExternalTtsCapabilities,
+  synthesizeCevioBatchLocal,
   synthesizeCevioSpeech,
   type CevioVoiceParams,
   type ExternalSpeaker,
@@ -658,28 +659,54 @@ export function ExternalTtsWorkspace({
     };
 
     try {
-      const wavBlobs: Blob[] = [];
-      const lineDurations: { text: string; durationSec: number }[] = [];
+      let mergedWavBlob: Blob;
+      let lineDurations: { text: string; durationSec: number }[];
+      let totalDurationSec: number;
 
-      for (let i = 0; i < nonEmptyLines.length; i++) {
-        if (controller.signal.aborted) {
-          throw new DOMException('Aborted', 'AbortError');
+      if (connectionMode === 'local-win32') {
+        const batchResult = await synthesizeCevioBatchLocal(
+          {
+            lines: nonEmptyLines,
+            cast: selectedSpeaker.id,
+            styleName: selectedStyleId,
+            params: cevioParams,
+          },
+          (current, total) => {
+            if (!controller.signal.aborted) {
+              setGenerationProgress({ current, total });
+            }
+          },
+          controller.signal
+        );
+        mergedWavBlob = batchResult.wavBlob;
+        lineDurations = batchResult.lineDurations;
+        totalDurationSec =
+          batchResult.totalDurationSec ||
+          lineDurations.reduce((sum, item) => sum + item.durationSec, 0);
+      } else {
+        const wavBlobs: Blob[] = [];
+        lineDurations = [];
+
+        for (let i = 0; i < nonEmptyLines.length; i++) {
+          if (controller.signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          const lineText = nonEmptyLines[i];
+          const wavBlob = await synthesizeLineToWav(lineText, controller.signal);
+          const lineDurSec = await getWavBlobDurationSeconds(wavBlob);
+          wavBlobs.push(wavBlob);
+          lineDurations.push({
+            text: lineText,
+            durationSec: lineDurSec ?? Math.max(0.5, lineText.length * 0.16),
+          });
+          setGenerationProgress({ current: i + 1, total: nonEmptyLines.length });
         }
-        const lineText = nonEmptyLines[i];
-        const wavBlob = await synthesizeLineToWav(lineText, controller.signal);
-        const lineDurSec = await getWavBlobDurationSeconds(wavBlob);
-        wavBlobs.push(wavBlob);
-        lineDurations.push({
-          text: lineText,
-          durationSec: lineDurSec ?? Math.max(0.5, lineText.length * 0.16),
-        });
-        setGenerationProgress({ current: i + 1, total: nonEmptyLines.length });
-      }
 
-      const mergedWavBlob = await mergeWavBlobs(wavBlobs);
-      const totalDurationSec =
-        (await getWavBlobDurationSeconds(mergedWavBlob)) ??
-        lineDurations.reduce((sum, item) => sum + item.durationSec, 0);
+        mergedWavBlob = await mergeWavBlobs(wavBlobs);
+        totalDurationSec =
+          (await getWavBlobDurationSeconds(mergedWavBlob)) ??
+          lineDurations.reduce((sum, item) => sum + item.durationSec, 0);
+      }
 
       let outputBlob: Blob = mergedWavBlob;
       if (audioFormat === 'mp3') {
