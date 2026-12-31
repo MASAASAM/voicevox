@@ -6,6 +6,7 @@ import type {
   FilenameSeparator,
   ResolvedEndpoints,
   Speaker,
+  VoiceParams,
 } from '../types/voicevox';
 
 export const DEFAULT_VOICEVOX_URL = 'http://127.0.0.1:50021';
@@ -258,24 +259,169 @@ export async function fetchSpeakers(
   }
 }
 
+export const VOICEVOX_NATIVE_DEFAULTS: VoiceParams = {
+  speedScale: 1.0,
+  pitchScale: 0.0,
+  intonationScale: 1.0,
+  volumeScale: 1.0,
+  prePhonemeLength: 0.1,
+  postPhonemeLength: 0.1,
+};
+
+export const DEFAULT_VOICEVOX_PARAMS: VoiceParams = {
+  speedScale: 1.0,
+  pitchScale: 0.0,
+  intonationScale: 1.0,
+  volumeScale: 1.0,
+  prePhonemeLength: 0.1,
+  postPhonemeLength: 1.0,
+};
+
 export interface PrioritySpeakerRule {
   name: string;
   style?: string;
+}
+
+export interface VoicevoxPriorityConfig {
+  prioritySpeakers: PrioritySpeakerRule[];
+  defaultParams?: Partial<VoiceParams>;
+}
+
+function clampVoicevoxFloat(
+  raw: unknown,
+  min: number,
+  max: number
+): number | undefined {
+  const num =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && raw.trim() !== ''
+        ? Number(raw)
+        : Number.NaN;
+  if (!Number.isFinite(num)) return undefined;
+  const clamped = Math.min(max, Math.max(min, num));
+  return Math.round(clamped * 1000) / 1000;
+}
+
+function parsePartialVoicevoxParams(
+  raw: unknown
+): Partial<VoiceParams> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  const parsed: Partial<VoiceParams> = {};
+
+  const speedScale = clampVoicevoxFloat(
+    obj.speedScale ?? obj.speed_scale ?? obj.speed,
+    0.5,
+    2.0
+  );
+  if (speedScale !== undefined) parsed.speedScale = speedScale;
+
+  const pitchScale = clampVoicevoxFloat(
+    obj.pitchScale ?? obj.pitch_scale ?? obj.pitch,
+    -0.15,
+    0.15
+  );
+  if (pitchScale !== undefined) parsed.pitchScale = pitchScale;
+
+  const intonationScale = clampVoicevoxFloat(
+    obj.intonationScale ?? obj.intonation_scale ?? obj.intonation,
+    0.0,
+    2.0
+  );
+  if (intonationScale !== undefined) parsed.intonationScale = intonationScale;
+
+  const volumeScale = clampVoicevoxFloat(
+    obj.volumeScale ?? obj.volume_scale ?? obj.volume,
+    0.0,
+    2.0
+  );
+  if (volumeScale !== undefined) parsed.volumeScale = volumeScale;
+
+  const prePhonemeLength = clampVoicevoxFloat(
+    obj.prePhonemeLength ?? obj.pre_phoneme_length ?? obj.preSilence,
+    0.0,
+    10.0
+  );
+  if (prePhonemeLength !== undefined) {
+    parsed.prePhonemeLength = prePhonemeLength;
+  }
+
+  const postPhonemeLength = clampVoicevoxFloat(
+    obj.postPhonemeLength ?? obj.post_phoneme_length ?? obj.postSilence,
+    0.0,
+    10.0
+  );
+  if (postPhonemeLength !== undefined) {
+    parsed.postPhonemeLength = postPhonemeLength;
+  }
+
+  return Object.keys(parsed).length > 0 ? parsed : undefined;
+}
+
+export function mergeVoicevoxParams(
+  partial?: Partial<VoiceParams>,
+  base: VoiceParams = DEFAULT_VOICEVOX_PARAMS
+): VoiceParams {
+  if (!partial) return { ...base };
+  return {
+    speedScale:
+      typeof partial.speedScale === 'number'
+        ? partial.speedScale
+        : base.speedScale,
+    pitchScale:
+      typeof partial.pitchScale === 'number'
+        ? partial.pitchScale
+        : base.pitchScale,
+    intonationScale:
+      typeof partial.intonationScale === 'number'
+        ? partial.intonationScale
+        : base.intonationScale,
+    volumeScale:
+      typeof partial.volumeScale === 'number'
+        ? partial.volumeScale
+        : base.volumeScale,
+    prePhonemeLength:
+      typeof partial.prePhonemeLength === 'number'
+        ? partial.prePhonemeLength
+        : base.prePhonemeLength,
+    postPhonemeLength:
+      typeof partial.postPhonemeLength === 'number'
+        ? partial.postPhonemeLength
+        : base.postPhonemeLength,
+  };
+}
+
+export function areVoicevoxParamsEqual(
+  a: VoiceParams,
+  b: VoiceParams
+): boolean {
+  const eps = 1e-6;
+  return (
+    Math.abs(a.speedScale - b.speedScale) < eps &&
+    Math.abs(a.pitchScale - b.pitchScale) < eps &&
+    Math.abs(a.intonationScale - b.intonationScale) < eps &&
+    Math.abs(a.volumeScale - b.volumeScale) < eps &&
+    Math.abs(a.prePhonemeLength - b.prePhonemeLength) < eps &&
+    Math.abs(a.postPhonemeLength - b.postPhonemeLength) < eps
+  );
 }
 
 function normalizeSpeakerName(name: string): string {
   return name.normalize('NFKC').trim().toLowerCase();
 }
 
-export async function fetchPrioritySpeakers(
+export async function fetchVoicevoxPriorityConfig(
   signal?: AbortSignal
-): Promise<PrioritySpeakerRule[]> {
+): Promise<VoicevoxPriorityConfig> {
   try {
     const res = await fetch('/priority-speakers.json', {
       cache: 'no-store',
       signal,
     });
-    if (!res.ok) return [];
+    if (!res.ok) return { prioritySpeakers: [] };
     const data: unknown = await res.json();
 
     const rawList = Array.isArray(data)
@@ -286,10 +432,10 @@ export async function fetchPrioritySpeakers(
         ? (data as { prioritySpeakers: unknown[] }).prioritySpeakers
         : [];
 
-    const rules: PrioritySpeakerRule[] = [];
+    const prioritySpeakers: PrioritySpeakerRule[] = [];
     for (const item of rawList) {
       if (typeof item === 'string' && item.trim()) {
-        rules.push({ name: item.trim() });
+        prioritySpeakers.push({ name: item.trim() });
       } else if (
         item &&
         typeof item === 'object' &&
@@ -297,7 +443,7 @@ export async function fetchPrioritySpeakers(
         (item as { name: string }).name.trim()
       ) {
         const obj = item as { name: string; style?: unknown };
-        rules.push({
+        prioritySpeakers.push({
           name: obj.name.trim(),
           style:
             typeof obj.style === 'string' && obj.style.trim()
@@ -306,10 +452,27 @@ export async function fetchPrioritySpeakers(
         });
       }
     }
-    return rules;
+
+    const defaultParams =
+      data && typeof data === 'object' && !Array.isArray(data)
+        ? parsePartialVoicevoxParams(
+            (data as Record<string, unknown>).defaultParams ??
+              (data as Record<string, unknown>).voiceParams ??
+              (data as Record<string, unknown>).params
+          )
+        : undefined;
+
+    return { prioritySpeakers, defaultParams };
   } catch {
-    return [];
+    return { prioritySpeakers: [] };
   }
+}
+
+export async function fetchPrioritySpeakers(
+  signal?: AbortSignal
+): Promise<PrioritySpeakerRule[]> {
+  const cfg = await fetchVoicevoxPriorityConfig(signal);
+  return cfg.prioritySpeakers;
 }
 
 export function applySpeakerPriority(

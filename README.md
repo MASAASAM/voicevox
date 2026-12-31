@@ -114,8 +114,9 @@ VOICEVOX エンジンと連携し、入力した複数行のテキストを音�
 - **出力形式**: WAV（デフォルト・無劣化／動画作成時の二重圧縮を防止） / MP3（160 kbps）
 - **区切り文字**: 「`_` 区切り」（デフォルト） / 「連結（区切りなし）」
   - ※ 生成ファイル名の区切り文字に反映されます。
-- **音声詳細パラメータ**（折りたたみパネルから調整・リセット可能）:
-  - 話速（既定 `1.0`） / 音高（既定 `0.0`） / 抑揚（既定 `1.0`） / 音量（既定 `1.0`） / 開始無音（既定 `0.1` 秒） / 終了無音（既定 `1.0` 秒）
+- **音声詳細パラメータ**（折りたたみパネルから調整・「設定を再読込」「設定ファイルの値に戻す」「VOICEVOX初期値に戻す」に対応）:
+  - 話速（`speedScale` / VOICEVOX 初期値 `1.0`） / 音高（`pitchScale` / 初期値 `0.0`） / 抑揚（`intonationScale` / 初期値 `1.0`） / 音量（`volumeScale` / 初期値 `1.0`） / 開始無音（`prePhonemeLength` / 初期値 `0.1` 秒） / 末尾無音（`postPhonemeLength` / VOICEVOX 初期値 `0.1` 秒・本アプリ標準 `1.0` 秒）
+  - これらのデフォルト値は `public/priority-speakers.json` の `"defaultParams"` で自由に変更でき、起動時・再読込時に自動適用されます（VOICEVOX 本来の初期値は同ファイル先頭の `"voicevoxNativeDefaults"` および各項目下部で確認できます）。
 
 #### 作成・再生アクション
 - **テスト再生**: ファイルを保存せず、各行を順番にブラウザ上で試聴できます（途中停止可）。
@@ -317,7 +318,7 @@ VoiSona Talk のローカル REST API（`http://127.0.0.1:32766/api/talk/v1/`）
 - **VoiSona Talk に接続できない・401 認証エラーが出る場合**:
   VoiSona Talk が起動していることと、`編集 > 環境設定 > API` で API が有効になっていることを確認し、登録済みのユーザー名（VoiSona アカウント）と API パスワードを接続パネルまたは `.env` へ入力して再接続してください。
 - **優先話者・優先キャスト・優先ボイスのリストを変更したい場合**:
-  - VOICEVOX：`public/priority-speakers.json` の `"prioritySpeakers"` 配列を編集すると、ランダム選出の対象話者を自由に変更できます。
+  - VOICEVOX：`public/priority-speakers.json` の `"prioritySpeakers"` 配列でランダム選出の対象話者を、`"defaultParams"` で音声パラメータ（`speedScale` / `pitchScale` / `intonationScale` / `volumeScale` / `prePhonemeLength` / `postPhonemeLength`）のデフォルト値を自由に変更できます（VOICEVOX 本来の初期値は同ファイル先頭の `"voicevoxNativeDefaults"` に記載しています）。
   - CeVIO AI：`public/priority-cevio-casts.json` の `"defaultParams"`（全キャスト共通の音声詳細パラメータ）、`"priorityCasts"`（`{ "cast": "キャスト名", "style": "優先スタイル名", "params": { "speed": 55, ... } }` 形式、`"styles"` 配列指定・キャスト別 `"params"` 上書き可）、および `"priorityStyles"`（共通の優先スタイル順）を編集すると、一覧の優先表示・初期選択・キャスト切替時のスタイルおよび音声詳細パラメータを自由に変更できます（CeVIO AI 本来の初期値は同ファイル先頭の `"cevioNativeDefaults"` に記載しています）。
   - VoiSona Talk：`public/priority-voisona-voices.json` の `"priorityVoices"`（`{ "voice": "ボイス名", "style": "優先スタイル名" }` 形式、`"styles"` 配列指定も可）および `"priorityStyles"`（共通の優先スタイル順）を編集すると、一覧の優先表示および初期選択・ボイス切替時の自動選択スタイルを自由に変更できます。
 - **長時間の文字起こしや動画エンコードについて**:

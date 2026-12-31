@@ -1,4 +1,21 @@
 {
+  "voicevoxNativeDefaults": {
+    "description": "VOICEVOX 本来の初期値（参照用）: 話速・抑揚・音量 = 1.0 / 音高 = 0.0 / 開始無音 = 0.1秒 / 末尾無音 = 0.1秒（本アプリの既定では末尾無音 1.0秒）",
+    "speedScale": 1.0,
+    "pitchScale": 0.0,
+    "intonationScale": 1.0,
+    "volumeScale": 1.0,
+    "prePhonemeLength": 0.1,
+    "postPhonemeLength": 0.1
+  },
+  "defaultParams": {
+    "speedScale": 0.90,
+    "pitchScale": 0.0,
+    "intonationScale": 1.05,
+    "volumeScale": 1.0,
+    "prePhonemeLength": 0.1,
+    "postPhonemeLength": 1.1
+  },
   "prioritySpeakers": [
     "ずんだもん",
     "四国めたん",

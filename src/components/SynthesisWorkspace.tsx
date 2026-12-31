@@ -38,6 +38,8 @@ import type {
   VoiceParams,
 } from '../types/voicevox';
 import {
+  VOICEVOX_NATIVE_DEFAULTS,
+  areVoicevoxParamsEqual,
   buildAudioFilename,
   downloadLocalBridgeScript,
 } from '../services/voicevoxApi';
@@ -60,8 +62,12 @@ interface SynthesisWorkspaceProps {
   audioFormat: AudioFormat;
   onAudioFormatChange: (format: AudioFormat) => void;
   voiceParams: VoiceParams;
+  configDefaultVoiceParams: VoiceParams;
+  isReloadingVoiceParamsConfig: boolean;
   onVoiceParamsChange: (next: VoiceParams) => void;
+  onReloadVoiceParamsConfig: () => void;
   onResetVoiceParams: () => void;
+  onResetToNativeVoiceParams: () => void;
   isGenerating: boolean;
   generationMode: 'single' | 'merged' | null;
   generationProgress: { current: number; total: number } | null;
@@ -116,8 +122,12 @@ export function SynthesisWorkspace({
   audioFormat,
   onAudioFormatChange,
   voiceParams,
+  configDefaultVoiceParams,
+  isReloadingVoiceParamsConfig,
   onVoiceParamsChange,
+  onReloadVoiceParamsConfig,
   onResetVoiceParams,
+  onResetToNativeVoiceParams,
   isGenerating,
   generationMode,
   generationProgress,
@@ -288,11 +298,51 @@ export function SynthesisWorkspace({
 
   const isBusy = isGenerating || isTesting;
 
-  const isParamsCustomized =
-    voiceParams.speedScale !== 1 ||
-    voiceParams.pitchScale !== 0 ||
-    voiceParams.intonationScale !== 1 ||
-    voiceParams.volumeScale !== 1;
+  const eps = 1e-6;
+  const isSilenceDiffFromConfig =
+    Math.abs(
+      voiceParams.prePhonemeLength - configDefaultVoiceParams.prePhonemeLength
+    ) >= eps ||
+    Math.abs(
+      voiceParams.postPhonemeLength - configDefaultVoiceParams.postPhonemeLength
+    ) >= eps;
+
+  const isCoreDiffFromConfig =
+    Math.abs(voiceParams.speedScale - configDefaultVoiceParams.speedScale) >=
+      eps ||
+    Math.abs(voiceParams.pitchScale - configDefaultVoiceParams.pitchScale) >=
+      eps ||
+    Math.abs(
+      voiceParams.intonationScale - configDefaultVoiceParams.intonationScale
+    ) >= eps ||
+    Math.abs(voiceParams.volumeScale - configDefaultVoiceParams.volumeScale) >=
+      eps;
+
+  const isCoreConfigDiffFromNative =
+    Math.abs(
+      configDefaultVoiceParams.speedScale - VOICEVOX_NATIVE_DEFAULTS.speedScale
+    ) >= eps ||
+    Math.abs(
+      configDefaultVoiceParams.pitchScale - VOICEVOX_NATIVE_DEFAULTS.pitchScale
+    ) >= eps ||
+    Math.abs(
+      configDefaultVoiceParams.intonationScale -
+        VOICEVOX_NATIVE_DEFAULTS.intonationScale
+    ) >= eps ||
+    Math.abs(
+      configDefaultVoiceParams.volumeScale -
+        VOICEVOX_NATIVE_DEFAULTS.volumeScale
+    ) >= eps;
+
+  const isAnyDiffFromConfig = !areVoicevoxParamsEqual(
+    voiceParams,
+    configDefaultVoiceParams
+  );
+
+  const isAnyDiffFromNative = !areVoicevoxParamsEqual(
+    voiceParams,
+    VOICEVOX_NATIVE_DEFAULTS
+  );
 
   return (
     <div className="max-w-[1120px] mx-auto px-6 py-8 space-y-8">
@@ -952,118 +1002,149 @@ export function SynthesisWorkspace({
                   prePhonemeLength / postPhonemeLength
                 </span>
               </div>
-              {(voiceParams.prePhonemeLength !== 0.1 ||
-                voiceParams.postPhonemeLength !== 1.0) && (
+              {isSilenceDiffFromConfig && (
                 <button
                   type="button"
                   disabled={isGenerating}
                   onClick={() =>
                     onVoiceParamsChange({
                       ...voiceParams,
-                      prePhonemeLength: 0.1,
-                      postPhonemeLength: 1.0,
+                      prePhonemeLength:
+                        configDefaultVoiceParams.prePhonemeLength,
+                      postPhonemeLength:
+                        configDefaultVoiceParams.postPhonemeLength,
                     })
                   }
-                  className="inline-flex items-center gap-1 text-xs text-[#4B5563] hover:text-[#111827] disabled:opacity-40 transition-colors whitespace-nowrap"
+                  className="inline-flex items-center gap-1 text-xs text-[#0B6E4B] hover:text-[#0F8A5F] disabled:opacity-40 transition-colors whitespace-nowrap"
                 >
                   <RotateCcw className="w-3 h-3" aria-hidden="true" />
-                  <span>既定値に戻す</span>
+                  <span>設定ファイルの値に戻す</span>
                 </button>
               )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="flex items-center gap-3">
-                <label
-                  htmlFor="param-pre-silence"
-                  className="text-xs font-medium text-[#374151] whitespace-nowrap shrink-0 w-20"
-                >
-                  開始無音
-                </label>
-                <input
-                  type="range"
-                  min={0}
-                  max={3}
-                  step={0.05}
-                  value={Math.min(3, Math.max(0, voiceParams.prePhonemeLength))}
-                  disabled={isGenerating}
-                  aria-label="開始無音スライダー"
-                  onChange={(e) =>
-                    onVoiceParamsChange({
-                      ...voiceParams,
-                      prePhonemeLength: Number(e.target.value),
-                    })
-                  }
-                  className="flex-1 accent-[#0F8A5F]"
-                />
-                <div className="flex items-center gap-1 shrink-0">
+              <div className="space-y-1">
+                <div className="flex items-center gap-3">
+                  <label
+                    htmlFor="param-pre-silence"
+                    className="text-xs font-medium text-[#374151] whitespace-nowrap shrink-0 w-20"
+                  >
+                    開始無音
+                  </label>
                   <input
-                    id="param-pre-silence"
-                    type="number"
+                    type="range"
                     min={0}
-                    max={10}
+                    max={3}
                     step={0.05}
-                    value={voiceParams.prePhonemeLength}
+                    value={Math.min(3, Math.max(0, voiceParams.prePhonemeLength))}
                     disabled={isGenerating}
-                    onChange={(e) => {
-                      const val = Number.parseFloat(e.target.value);
+                    aria-label="開始無音スライダー"
+                    onChange={(e) =>
                       onVoiceParamsChange({
                         ...voiceParams,
-                        prePhonemeLength: Number.isNaN(val)
-                          ? 0
-                          : Math.min(10, Math.max(0, val)),
-                      });
-                    }}
-                    className="w-20 h-8 px-2 text-right text-xs font-mono tabular-nums text-[#111827] bg-white border border-[#D1D5DB] rounded-md focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6]"
+                        prePhonemeLength: Number(e.target.value),
+                      })
+                    }
+                    className="flex-1 accent-[#0F8A5F]"
                   />
-                  <span className="text-xs text-[#6B7280]">秒</span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <input
+                      id="param-pre-silence"
+                      type="number"
+                      min={0}
+                      max={10}
+                      step={0.05}
+                      value={voiceParams.prePhonemeLength}
+                      disabled={isGenerating}
+                      onChange={(e) => {
+                        const val = Number.parseFloat(e.target.value);
+                        onVoiceParamsChange({
+                          ...voiceParams,
+                          prePhonemeLength: Number.isNaN(val)
+                            ? 0
+                            : Math.min(10, Math.max(0, val)),
+                        });
+                      }}
+                      className="w-20 h-8 px-2 text-right text-xs font-mono tabular-nums text-[#111827] bg-white border border-[#D1D5DB] rounded-md focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6]"
+                    />
+                    <span className="text-xs text-[#6B7280]">秒</span>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#6B7280] pl-[5.75rem]">
+                  <span>
+                    VOICEVOX初期値: {VOICEVOX_NATIVE_DEFAULTS.prePhonemeLength.toFixed(2)}秒
+                  </span>
+                  {Math.abs(
+                    configDefaultVoiceParams.prePhonemeLength -
+                      VOICEVOX_NATIVE_DEFAULTS.prePhonemeLength
+                  ) >= eps && (
+                    <span className="text-[#0B6E4B]">
+                      設定値: {configDefaultVoiceParams.prePhonemeLength.toFixed(2)}秒
+                    </span>
+                  )}
                 </div>
               </div>
 
-              <div className="flex items-center gap-3">
-                <label
-                  htmlFor="param-post-silence"
-                  className="text-xs font-medium text-[#374151] whitespace-nowrap shrink-0 w-20"
-                >
-                  末尾無音
-                </label>
-                <input
-                  type="range"
-                  min={0}
-                  max={3}
-                  step={0.05}
-                  value={Math.min(3, Math.max(0, voiceParams.postPhonemeLength))}
-                  disabled={isGenerating}
-                  aria-label="末尾無音スライダー"
-                  onChange={(e) =>
-                    onVoiceParamsChange({
-                      ...voiceParams,
-                      postPhonemeLength: Number(e.target.value),
-                    })
-                  }
-                  className="flex-1 accent-[#0F8A5F]"
-                />
-                <div className="flex items-center gap-1 shrink-0">
+              <div className="space-y-1">
+                <div className="flex items-center gap-3">
+                  <label
+                    htmlFor="param-post-silence"
+                    className="text-xs font-medium text-[#374151] whitespace-nowrap shrink-0 w-20"
+                  >
+                    末尾無音
+                  </label>
                   <input
-                    id="param-post-silence"
-                    type="number"
+                    type="range"
                     min={0}
-                    max={10}
+                    max={3}
                     step={0.05}
-                    value={voiceParams.postPhonemeLength}
+                    value={Math.min(3, Math.max(0, voiceParams.postPhonemeLength))}
                     disabled={isGenerating}
-                    onChange={(e) => {
-                      const val = Number.parseFloat(e.target.value);
+                    aria-label="末尾無音スライダー"
+                    onChange={(e) =>
                       onVoiceParamsChange({
                         ...voiceParams,
-                        postPhonemeLength: Number.isNaN(val)
-                          ? 0
-                          : Math.min(10, Math.max(0, val)),
-                      });
-                    }}
-                    className="w-20 h-8 px-2 text-right text-xs font-mono tabular-nums text-[#111827] bg-white border border-[#D1D5DB] rounded-md focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6]"
+                        postPhonemeLength: Number(e.target.value),
+                      })
+                    }
+                    className="flex-1 accent-[#0F8A5F]"
                   />
-                  <span className="text-xs text-[#6B7280]">秒</span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <input
+                      id="param-post-silence"
+                      type="number"
+                      min={0}
+                      max={10}
+                      step={0.05}
+                      value={voiceParams.postPhonemeLength}
+                      disabled={isGenerating}
+                      onChange={(e) => {
+                        const val = Number.parseFloat(e.target.value);
+                        onVoiceParamsChange({
+                          ...voiceParams,
+                          postPhonemeLength: Number.isNaN(val)
+                            ? 0
+                            : Math.min(10, Math.max(0, val)),
+                        });
+                      }}
+                      className="w-20 h-8 px-2 text-right text-xs font-mono tabular-nums text-[#111827] bg-white border border-[#D1D5DB] rounded-md focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6]"
+                    />
+                    <span className="text-xs text-[#6B7280]">秒</span>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#6B7280] pl-[5.75rem]">
+                  <span>
+                    VOICEVOX初期値: {VOICEVOX_NATIVE_DEFAULTS.postPhonemeLength.toFixed(2)}秒
+                  </span>
+                  {Math.abs(
+                    configDefaultVoiceParams.postPhonemeLength -
+                      VOICEVOX_NATIVE_DEFAULTS.postPhonemeLength
+                  ) >= eps && (
+                    <span className="text-[#0B6E4B]">
+                      設定値: {configDefaultVoiceParams.postPhonemeLength.toFixed(2)}秒
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
@@ -1079,9 +1160,15 @@ export function SynthesisWorkspace({
             >
               <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
               <span>音声パラメータ調整（任意）</span>
-              {isParamsCustomized && (
-                <span className="text-[#0F8A5F]">· 変更あり</span>
-              )}
+              {isCoreDiffFromConfig ? (
+                <span className="text-[#0F8A5F] font-mono tabular-nums">
+                  (手動変更済み)
+                </span>
+              ) : isCoreConfigDiffFromNative ? (
+                <span className="text-[#0F8A5F] font-mono tabular-nums">
+                  (設定ファイル適用中)
+                </span>
+              ) : null}
               {showParams ? (
                 <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
               ) : (
@@ -1092,12 +1179,12 @@ export function SynthesisWorkspace({
             {showParams && (
               <div className="mt-4 pt-4 border-t border-[#F3F4F6] space-y-4">
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-                  <div className="space-y-1.5">
+                  <div className="space-y-1">
                     <div className="flex items-center justify-between text-xs">
                       <label htmlFor="param-speed" className="text-[#374151] font-medium">
                         話速
                       </label>
-                      <span className="font-mono tabular-nums text-[#111827]">
+                      <span className="font-mono tabular-nums font-semibold text-[#111827]">
                         {voiceParams.speedScale.toFixed(2)}
                       </span>
                     </div>
@@ -1117,14 +1204,27 @@ export function SynthesisWorkspace({
                       }
                       className="w-full accent-[#0F8A5F]"
                     />
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#6B7280]">
+                      <span>
+                        初期値: {VOICEVOX_NATIVE_DEFAULTS.speedScale.toFixed(2)}
+                      </span>
+                      {Math.abs(
+                        configDefaultVoiceParams.speedScale -
+                          VOICEVOX_NATIVE_DEFAULTS.speedScale
+                      ) >= eps && (
+                        <span className="text-[#0B6E4B]">
+                          設定値: {configDefaultVoiceParams.speedScale.toFixed(2)}
+                        </span>
+                      )}
+                    </div>
                   </div>
 
-                  <div className="space-y-1.5">
+                  <div className="space-y-1">
                     <div className="flex items-center justify-between text-xs">
                       <label htmlFor="param-pitch" className="text-[#374151] font-medium">
                         音高
                       </label>
-                      <span className="font-mono tabular-nums text-[#111827]">
+                      <span className="font-mono tabular-nums font-semibold text-[#111827]">
                         {voiceParams.pitchScale.toFixed(2)}
                       </span>
                     </div>
@@ -1144,14 +1244,27 @@ export function SynthesisWorkspace({
                       }
                       className="w-full accent-[#0F8A5F]"
                     />
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#6B7280]">
+                      <span>
+                        初期値: {VOICEVOX_NATIVE_DEFAULTS.pitchScale.toFixed(2)}
+                      </span>
+                      {Math.abs(
+                        configDefaultVoiceParams.pitchScale -
+                          VOICEVOX_NATIVE_DEFAULTS.pitchScale
+                      ) >= eps && (
+                        <span className="text-[#0B6E4B]">
+                          設定値: {configDefaultVoiceParams.pitchScale.toFixed(2)}
+                        </span>
+                      )}
+                    </div>
                   </div>
 
-                  <div className="space-y-1.5">
+                  <div className="space-y-1">
                     <div className="flex items-center justify-between text-xs">
                       <label htmlFor="param-intonation" className="text-[#374151] font-medium">
                         抑揚
                       </label>
-                      <span className="font-mono tabular-nums text-[#111827]">
+                      <span className="font-mono tabular-nums font-semibold text-[#111827]">
                         {voiceParams.intonationScale.toFixed(2)}
                       </span>
                     </div>
@@ -1171,14 +1284,27 @@ export function SynthesisWorkspace({
                       }
                       className="w-full accent-[#0F8A5F]"
                     />
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#6B7280]">
+                      <span>
+                        初期値: {VOICEVOX_NATIVE_DEFAULTS.intonationScale.toFixed(2)}
+                      </span>
+                      {Math.abs(
+                        configDefaultVoiceParams.intonationScale -
+                          VOICEVOX_NATIVE_DEFAULTS.intonationScale
+                      ) >= eps && (
+                        <span className="text-[#0B6E4B]">
+                          設定値: {configDefaultVoiceParams.intonationScale.toFixed(2)}
+                        </span>
+                      )}
+                    </div>
                   </div>
 
-                  <div className="space-y-1.5">
+                  <div className="space-y-1">
                     <div className="flex items-center justify-between text-xs">
                       <label htmlFor="param-volume" className="text-[#374151] font-medium">
                         音量
                       </label>
-                      <span className="font-mono tabular-nums text-[#111827]">
+                      <span className="font-mono tabular-nums font-semibold text-[#111827]">
                         {voiceParams.volumeScale.toFixed(2)}
                       </span>
                     </div>
@@ -1198,21 +1324,70 @@ export function SynthesisWorkspace({
                       }
                       className="w-full accent-[#0F8A5F]"
                     />
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#6B7280]">
+                      <span>
+                        初期値: {VOICEVOX_NATIVE_DEFAULTS.volumeScale.toFixed(2)}
+                      </span>
+                      {Math.abs(
+                        configDefaultVoiceParams.volumeScale -
+                          VOICEVOX_NATIVE_DEFAULTS.volumeScale
+                      ) >= eps && (
+                        <span className="text-[#0B6E4B]">
+                          設定値: {configDefaultVoiceParams.volumeScale.toFixed(2)}
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
 
-                {isParamsCustomized && (
-                  <div className="flex justify-end">
+                <div className="pt-2 border-t border-[#F3F4F6] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-[#6B7280]">
+                  <p className="leading-relaxed">
+                    自動設定ファイル:{' '}
+                    <code className="font-mono text-[#374151]">
+                      public/priority-speakers.json
+                    </code>{' '}
+                    （VOICEVOX 初期値: 話速・抑揚・音量 = 1.00 / 音高 = 0.00 /
+                    開始・末尾無音 = 0.10秒）
+                  </p>
+                  <div className="flex flex-wrap items-center gap-3 shrink-0">
                     <button
                       type="button"
-                      onClick={onResetVoiceParams}
-                      className="inline-flex items-center gap-1.5 text-xs text-[#4B5563] hover:text-[#111827] transition-colors whitespace-nowrap"
+                      onClick={onReloadVoiceParamsConfig}
+                      disabled={isGenerating || isReloadingVoiceParamsConfig}
+                      className="inline-flex items-center gap-1.5 text-xs text-[#4B5563] hover:text-[#111827] disabled:opacity-50 transition-colors whitespace-nowrap"
                     >
-                      <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>初期値に戻す</span>
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${
+                          isReloadingVoiceParamsConfig ? 'animate-spin' : ''
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <span>設定を再読込</span>
                     </button>
+                    {isAnyDiffFromConfig && (
+                      <button
+                        type="button"
+                        onClick={onResetVoiceParams}
+                        disabled={isGenerating}
+                        className="inline-flex items-center gap-1.5 text-xs text-[#0B6E4B] hover:text-[#0F8A5F] disabled:opacity-50 transition-colors whitespace-nowrap"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>設定ファイルの値に戻す</span>
+                      </button>
+                    )}
+                    {isAnyDiffFromNative && (
+                      <button
+                        type="button"
+                        onClick={onResetToNativeVoiceParams}
+                        disabled={isGenerating}
+                        className="inline-flex items-center gap-1.5 text-xs text-[#4B5563] hover:text-[#111827] disabled:opacity-50 transition-colors whitespace-nowrap"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>VOICEVOX初期値に戻す</span>
+                      </button>
+                    )}
                   </div>
-                )}
+                </div>
               </div>
             )}
           </div>

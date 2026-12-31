@@ -15,16 +15,19 @@ import type {
   VoiceParams,
 } from './types/voicevox';
 import {
+  DEFAULT_VOICEVOX_PARAMS,
   DEFAULT_VOICEVOX_URL,
+  VOICEVOX_NATIVE_DEFAULTS,
   applySpeakerPriority,
   buildAudioFilename,
   buildSrtFromLineDurations,
   convertWavBlobToMp3,
   createAudioQuery,
   fetchAvailableApis,
-  fetchPrioritySpeakers,
   fetchSpeakers,
+  fetchVoicevoxPriorityConfig,
   getWavBlobDurationSeconds,
+  mergeVoicevoxParams,
   mergeWavBlobs,
   normalizeBaseUrl,
   pickRandomSpeakersWithoutDuplicates,
@@ -44,15 +47,6 @@ import { SpeakersDirectory } from './components/SpeakersDirectory';
 import { ApiDirectory } from './components/ApiDirectory';
 import { ExternalTtsWorkspace } from './components/ExternalTtsWorkspace';
 import { VoiSonaWorkspace } from './components/VoiSonaWorkspace';
-
-const DEFAULT_VOICE_PARAMS: VoiceParams = {
-  speedScale: 1.0,
-  pitchScale: 0.0,
-  intonationScale: 1.0,
-  volumeScale: 1.0,
-  prePhonemeLength: 0.1,
-  postPhonemeLength: 1.0,
-};
 
 const DEFAULT_ENDPOINTS: ResolvedEndpoints = {
   speakersPath: '/speakers',
@@ -137,8 +131,13 @@ export default function App() {
   const [filenameSeparator, setFilenameSeparator] =
     useState<FilenameSeparator>('_');
   const [audioFormat, setAudioFormat] = useState<AudioFormat>('wav');
-  const [voiceParams, setVoiceParams] =
-    useState<VoiceParams>(DEFAULT_VOICE_PARAMS);
+  const [voiceParams, setVoiceParams] = useState<VoiceParams>(
+    DEFAULT_VOICEVOX_PARAMS
+  );
+  const [configDefaultVoiceParams, setConfigDefaultVoiceParams] =
+    useState<VoiceParams>(DEFAULT_VOICEVOX_PARAMS);
+  const [isReloadingVoiceParamsConfig, setIsReloadingVoiceParamsConfig] =
+    useState<boolean>(false);
 
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [generationMode, setGenerationMode] = useState<
@@ -193,20 +192,26 @@ export default function App() {
       setEngineVersion(discovery.engineVersion);
       setViaProxy(discovery.viaProxy);
 
-      // Step 2: After API list retrieval, access /speakers and apply priority-speakers.json order
-      const [rawSpeakerList, priorityRules] = await Promise.all([
+      // Step 2: After API list retrieval, access /speakers and apply priority-speakers.json order & defaultParams
+      const [rawSpeakerList, priorityConfig] = await Promise.all([
         fetchSpeakers(
           cleanUrl,
           discovery.resolved.speakersPath,
           controller.signal
         ),
-        fetchPrioritySpeakers(controller.signal),
+        fetchVoicevoxPriorityConfig(controller.signal),
       ]);
+      const resolvedDefaultParams = mergeVoicevoxParams(
+        priorityConfig.defaultParams
+      );
+      setConfigDefaultVoiceParams(resolvedDefaultParams);
+      setVoiceParams(resolvedDefaultParams);
+
       const {
         orderedSpeakers: speakerList,
         prioritySpeakers,
         preferredStyleByUuid,
-      } = applySpeakerPriority(rawSpeakerList, priorityRules);
+      } = applySpeakerPriority(rawSpeakerList, priorityConfig.prioritySpeakers);
       setSpeakers(speakerList);
       prioritySpeakersRef.current = prioritySpeakers;
       preferredStyleByUuidRef.current = preferredStyleByUuid;
@@ -273,10 +278,21 @@ export default function App() {
     }
   }, []);
 
-  // Automatically connect on startup
+  // Automatically load config defaults and connect on startup
   useEffect(() => {
+    const configController = new AbortController();
+    fetchVoicevoxPriorityConfig(configController.signal)
+      .then((priorityConfig) => {
+        if (configController.signal.aborted) return;
+        const resolved = mergeVoicevoxParams(priorityConfig.defaultParams);
+        setConfigDefaultVoiceParams(resolved);
+        setVoiceParams(resolved);
+      })
+      .catch(() => {});
+
     void initializeEngine(DEFAULT_VOICEVOX_URL);
     return () => {
+      configController.abort();
       connectAbortRef.current?.abort();
       synthesisAbortRef.current?.abort();
       testAbortRef.current?.abort();
@@ -288,6 +304,28 @@ export default function App() {
       createdUrlsRef.current.clear();
     };
   }, [initializeEngine]);
+
+  const handleReloadVoiceParamsConfig = useCallback(async () => {
+    setIsReloadingVoiceParamsConfig(true);
+    try {
+      const priorityConfig = await fetchVoicevoxPriorityConfig();
+      const resolved = mergeVoicevoxParams(priorityConfig.defaultParams);
+      setConfigDefaultVoiceParams(resolved);
+      setVoiceParams(resolved);
+      if (speakers.length > 0) {
+        const {
+          orderedSpeakers,
+          prioritySpeakers,
+          preferredStyleByUuid,
+        } = applySpeakerPriority(speakers, priorityConfig.prioritySpeakers);
+        setSpeakers(orderedSpeakers);
+        prioritySpeakersRef.current = prioritySpeakers;
+        preferredStyleByUuidRef.current = preferredStyleByUuid;
+      }
+    } finally {
+      setIsReloadingVoiceParamsConfig(false);
+    }
+  }, [speakers]);
 
   const handleSlotSpeakerChange = useCallback(
     (slotNumber: SpeakerSlotNumber, uuid: string) => {
@@ -1139,8 +1177,18 @@ export default function App() {
               audioFormat={audioFormat}
               onAudioFormatChange={setAudioFormat}
               voiceParams={voiceParams}
+              configDefaultVoiceParams={configDefaultVoiceParams}
+              isReloadingVoiceParamsConfig={isReloadingVoiceParamsConfig}
               onVoiceParamsChange={setVoiceParams}
-              onResetVoiceParams={() => setVoiceParams(DEFAULT_VOICE_PARAMS)}
+              onReloadVoiceParamsConfig={() =>
+                void handleReloadVoiceParamsConfig()
+              }
+              onResetVoiceParams={() =>
+                setVoiceParams(configDefaultVoiceParams)
+              }
+              onResetToNativeVoiceParams={() =>
+                setVoiceParams(VOICEVOX_NATIVE_DEFAULTS)
+              }
               isGenerating={isGenerating}
               generationMode={generationMode}
               generationProgress={generationProgress}
