@@ -49,6 +49,8 @@ import {
 } from '../services/voicevoxApi';
 import {
   applyCevioCastPriority,
+  areCevioParamsEqual,
+  CEVIO_NATIVE_DEFAULTS,
   DEFAULT_CEVIO_BRIDGE_URL,
   DEFAULT_CEVIO_PARAMS,
   DEFAULT_CEVIO_STYLE_ID,
@@ -56,6 +58,7 @@ import {
   fetchCevioPriorityConfig,
   fetchCevioSpeakers,
   fetchExternalTtsCapabilities,
+  mergeCevioParams,
   synthesizeCevioBatchLocal,
   synthesizeCevioSpeech,
   type CevioVoiceParams,
@@ -133,6 +136,12 @@ export function ExternalTtsWorkspace({
   const [showParams, setShowParams] = useState<boolean>(false);
   const [cevioParams, setCevioParams] =
     useState<CevioVoiceParams>(DEFAULT_CEVIO_PARAMS);
+  const [configDefaultParams, setConfigDefaultParams] =
+    useState<CevioVoiceParams>(DEFAULT_CEVIO_PARAMS);
+  const [activePresetParams, setActivePresetParams] =
+    useState<CevioVoiceParams>(DEFAULT_CEVIO_PARAMS);
+  const [isReloadingParamsConfig, setIsReloadingParamsConfig] =
+    useState<boolean>(false);
 
   // Generation & test playback states
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
@@ -165,6 +174,9 @@ export function ExternalTtsWorkspace({
   const createdUrlsRef = useRef<Set<string>>(new Set());
   const selectedSpeakerIdRef = useRef<string>('');
   const preferredStyleBySpeakerIdRef = useRef<Map<string, string>>(new Map());
+  const preferredParamsBySpeakerIdRef = useRef<Map<string, CevioVoiceParams>>(
+    new Map()
+  );
 
   useEffect(() => {
     selectedSpeakerIdRef.current = selectedSpeakerId;
@@ -210,11 +222,17 @@ export function ExternalTtsWorkspace({
         ]);
         if (controller.signal.aborted) return;
 
-        const { orderedSpeakers, preferredStyleBySpeakerId } =
-          applyCevioCastPriority(res.speakers, priorityConfig);
+        const {
+          orderedSpeakers,
+          preferredStyleBySpeakerId,
+          preferredParamsBySpeakerId,
+          resolvedDefaultParams,
+        } = applyCevioCastPriority(res.speakers, priorityConfig);
 
         setSpeakers(orderedSpeakers);
         preferredStyleBySpeakerIdRef.current = preferredStyleBySpeakerId;
+        preferredParamsBySpeakerIdRef.current = preferredParamsBySpeakerId;
+        setConfigDefaultParams(resolvedDefaultParams);
         setEngineVersion(res.version ?? '');
         setViaProxy(res.viaProxy);
 
@@ -227,6 +245,9 @@ export function ExternalTtsWorkspace({
           const preferredStyle =
             preferredStyleBySpeakerId.get(resolvedTarget.id) ??
             DEFAULT_STYLE_VALUE;
+          const targetPresetParams =
+            preferredParamsBySpeakerId.get(resolvedTarget.id) ??
+            resolvedDefaultParams;
 
           setSelectedSpeakerId(resolvedTarget.id);
           setSelectedStyleId((prevStyle) => {
@@ -241,10 +262,14 @@ export function ExternalTtsWorkspace({
             }
             return preferredStyle;
           });
+          setActivePresetParams(targetPresetParams);
+          setCevioParams(targetPresetParams);
           setShowConnectionPanel(false);
         } else {
           setSelectedSpeakerId('');
           setSelectedStyleId(DEFAULT_STYLE_VALUE);
+          setActivePresetParams(resolvedDefaultParams);
+          setCevioParams(resolvedDefaultParams);
           setConnectionError(
             'CeVIO AI には接続できましたが、利用可能な話者（キャスト）が見つかりませんでした。'
           );
@@ -264,7 +289,7 @@ export function ExternalTtsWorkspace({
     [bridgeUrl, connectionMode]
   );
 
-  // Detect host platform on mount without auto-connecting or launching CeVIO AI
+  // Detect host platform and load config file default params on mount without auto-connecting or launching CeVIO AI
   useEffect(() => {
     const capController = new AbortController();
     fetchExternalTtsCapabilities(capController.signal)
@@ -274,6 +299,16 @@ export function ExternalTtsWorkspace({
         if (caps.isWindows) {
           setConnectionMode('local-win32');
         }
+      })
+      .catch(() => {});
+
+    fetchCevioPriorityConfig(capController.signal)
+      .then((priorityConfig) => {
+        if (capController.signal.aborted) return;
+        const resolved = mergeCevioParams(priorityConfig.defaultParams);
+        setConfigDefaultParams(resolved);
+        setActivePresetParams(resolved);
+        setCevioParams(resolved);
       })
       .catch(() => {});
 
@@ -300,34 +335,81 @@ export function ExternalTtsWorkspace({
 
   const availableStyles = selectedSpeaker?.styles ?? [];
 
+  const selectedStyle = useMemo(
+    () => availableStyles.find((st) => st.id === selectedStyleId) ?? null,
+    [availableStyles, selectedStyleId]
+  );
+
   const resolvedStyleLabel = useMemo(() => {
     if (selectedStyleId === DEFAULT_STYLE_VALUE) {
       return '標準（既定）';
     }
-    const found = availableStyles.find((st) => st.id === selectedStyleId);
-    return found?.name ?? '標準';
-  }, [availableStyles, selectedStyleId]);
+    return selectedStyle?.name ?? '標準';
+  }, [selectedStyle, selectedStyleId]);
 
   const handleSpeakerChange = (nextId: string) => {
     setSelectedSpeakerId(nextId);
     const preferredStyle =
       preferredStyleBySpeakerIdRef.current.get(nextId) ?? DEFAULT_STYLE_VALUE;
     setSelectedStyleId(preferredStyle);
+    const preferredParams =
+      preferredParamsBySpeakerIdRef.current.get(nextId) ?? configDefaultParams;
+    setActivePresetParams(preferredParams);
+    setCevioParams(preferredParams);
   };
 
-  const handleResetParams = () => {
-    setCevioParams(DEFAULT_CEVIO_PARAMS);
+  const handleReloadParamsConfig = async () => {
+    setIsReloadingParamsConfig(true);
+    try {
+      const priorityConfig = await fetchCevioPriorityConfig();
+      if (speakers.length > 0) {
+        const {
+          orderedSpeakers,
+          preferredStyleBySpeakerId,
+          preferredParamsBySpeakerId,
+          resolvedDefaultParams,
+        } = applyCevioCastPriority(speakers, priorityConfig);
+        setSpeakers(orderedSpeakers);
+        preferredStyleBySpeakerIdRef.current = preferredStyleBySpeakerId;
+        preferredParamsBySpeakerIdRef.current = preferredParamsBySpeakerId;
+        setConfigDefaultParams(resolvedDefaultParams);
+        const targetParams =
+          preferredParamsBySpeakerId.get(selectedSpeakerIdRef.current) ??
+          resolvedDefaultParams;
+        setActivePresetParams(targetParams);
+        setCevioParams(targetParams);
+      } else {
+        const resolved = mergeCevioParams(priorityConfig.defaultParams);
+        setConfigDefaultParams(resolved);
+        setActivePresetParams(resolved);
+        setCevioParams(resolved);
+      }
+    } finally {
+      setIsReloadingParamsConfig(false);
+    }
   };
 
-  const isParamsCustomized = useMemo(
-    () =>
-      cevioParams.speed !== DEFAULT_CEVIO_PARAMS.speed ||
-      cevioParams.tone !== DEFAULT_CEVIO_PARAMS.tone ||
-      cevioParams.toneScale !== DEFAULT_CEVIO_PARAMS.toneScale ||
-      cevioParams.alpha !== DEFAULT_CEVIO_PARAMS.alpha ||
-      cevioParams.volume !== DEFAULT_CEVIO_PARAMS.volume ||
-      cevioParams.styleValue !== DEFAULT_CEVIO_PARAMS.styleValue,
+  const handleResetToConfigParams = () => {
+    setCevioParams(activePresetParams);
+  };
+
+  const handleResetToNativeDefaults = () => {
+    setCevioParams(CEVIO_NATIVE_DEFAULTS);
+  };
+
+  const isDiffFromConfig = useMemo(
+    () => !areCevioParamsEqual(cevioParams, activePresetParams),
+    [cevioParams, activePresetParams]
+  );
+
+  const isDiffFromNative = useMemo(
+    () => !areCevioParamsEqual(cevioParams, CEVIO_NATIVE_DEFAULTS),
     [cevioParams]
+  );
+
+  const isConfigDiffFromNative = useMemo(
+    () => !areCevioParamsEqual(activePresetParams, CEVIO_NATIVE_DEFAULTS),
+    [activePresetParams]
   );
 
   const handleCopyText = async (key: string, value: string) => {
@@ -1481,11 +1563,15 @@ export function ExternalTtsWorkspace({
             >
               <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
               <span>音声の詳細パラメータ</span>
-              {isParamsCustomized && (
+              {isDiffFromConfig ? (
                 <span className="text-[#0F8A5F] font-mono tabular-nums">
-                  (変更済み)
+                  (手動変更済み)
                 </span>
-              )}
+              ) : isConfigDiffFromNative ? (
+                <span className="text-[#0F8A5F] font-mono tabular-nums">
+                  (設定ファイル適用中)
+                </span>
+              ) : null}
               {showParams ? (
                 <ChevronUp className="w-3.5 h-3.5 text-[#9CA3AF]" aria-hidden="true" />
               ) : (
@@ -1504,6 +1590,9 @@ export function ExternalTtsWorkspace({
                     max={100}
                     step={1}
                     display={String(cevioParams.speed)}
+                    nativeDefaultLabel={`CeVIO初期値: ${CEVIO_NATIVE_DEFAULTS.speed}`}
+                    configDefault={activePresetParams.speed}
+                    nativeDefault={CEVIO_NATIVE_DEFAULTS.speed}
                     disabled={isGenerating}
                     onChange={(v) => setCevioParams((p) => ({ ...p, speed: v }))}
                   />
@@ -1515,6 +1604,9 @@ export function ExternalTtsWorkspace({
                     max={100}
                     step={1}
                     display={String(cevioParams.tone)}
+                    nativeDefaultLabel={`CeVIO初期値: ${CEVIO_NATIVE_DEFAULTS.tone}`}
+                    configDefault={activePresetParams.tone}
+                    nativeDefault={CEVIO_NATIVE_DEFAULTS.tone}
                     disabled={isGenerating}
                     onChange={(v) => setCevioParams((p) => ({ ...p, tone: v }))}
                   />
@@ -1526,6 +1618,9 @@ export function ExternalTtsWorkspace({
                     max={100}
                     step={1}
                     display={String(cevioParams.toneScale)}
+                    nativeDefaultLabel={`CeVIO初期値: ${CEVIO_NATIVE_DEFAULTS.toneScale}`}
+                    configDefault={activePresetParams.toneScale}
+                    nativeDefault={CEVIO_NATIVE_DEFAULTS.toneScale}
                     disabled={isGenerating}
                     onChange={(v) =>
                       setCevioParams((p) => ({ ...p, toneScale: v }))
@@ -1539,6 +1634,9 @@ export function ExternalTtsWorkspace({
                     max={100}
                     step={1}
                     display={String(cevioParams.alpha)}
+                    nativeDefaultLabel={`CeVIO初期値: ${CEVIO_NATIVE_DEFAULTS.alpha}`}
+                    configDefault={activePresetParams.alpha}
+                    nativeDefault={CEVIO_NATIVE_DEFAULTS.alpha}
                     disabled={isGenerating}
                     onChange={(v) => setCevioParams((p) => ({ ...p, alpha: v }))}
                   />
@@ -1550,38 +1648,88 @@ export function ExternalTtsWorkspace({
                     max={100}
                     step={1}
                     display={String(cevioParams.volume)}
+                    nativeDefaultLabel={`CeVIO初期値: ${CEVIO_NATIVE_DEFAULTS.volume}`}
+                    configDefault={activePresetParams.volume}
+                    nativeDefault={CEVIO_NATIVE_DEFAULTS.volume}
                     disabled={isGenerating}
                     onChange={(v) => setCevioParams((p) => ({ ...p, volume: v }))}
                   />
-                  {selectedStyleId !== DEFAULT_STYLE_VALUE && (
-                    <ParamSlider
-                      id="cevio-style-value"
-                      label="選択スタイルの強さ"
-                      value={cevioParams.styleValue}
-                      min={0}
-                      max={100}
-                      step={1}
-                      display={String(cevioParams.styleValue)}
-                      disabled={isGenerating}
-                      onChange={(v) =>
-                        setCevioParams((p) => ({ ...p, styleValue: v }))
-                      }
-                    />
-                  )}
+                  <ParamSlider
+                    id="cevio-style-value"
+                    label="選択スタイルの強さ"
+                    value={cevioParams.styleValue}
+                    min={0}
+                    max={100}
+                    step={1}
+                    display={String(cevioParams.styleValue)}
+                    nativeDefaultLabel={
+                      selectedStyle &&
+                      typeof selectedStyle.defaultValue === 'number'
+                        ? `CeVIO初期値: ${CEVIO_NATIVE_DEFAULTS.styleValue} (読込時: ${selectedStyle.defaultValue})`
+                        : `CeVIO初期値: ${CEVIO_NATIVE_DEFAULTS.styleValue}`
+                    }
+                    configDefault={activePresetParams.styleValue}
+                    nativeDefault={CEVIO_NATIVE_DEFAULTS.styleValue}
+                    helperNote={
+                      selectedStyleId === DEFAULT_STYLE_VALUE
+                        ? '※感情スタイル選択時に適用'
+                        : undefined
+                    }
+                    disabled={isGenerating}
+                    onChange={(v) =>
+                      setCevioParams((p) => ({ ...p, styleValue: v }))
+                    }
+                  />
                 </div>
 
-                {isParamsCustomized && (
-                  <div className="flex justify-end">
+                <div className="pt-2 border-t border-[#F3F4F6] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-[#6B7280]">
+                  <p className="leading-relaxed">
+                    自動設定ファイル:{' '}
+                    <code className="font-mono text-[#374151]">
+                      public/priority-cevio-casts.json
+                    </code>{' '}
+                    （CeVIO AI 初期値: 速さ・高さ・抑揚・声質・大きさ = 50 /
+                    スタイル強さ = 100）
+                  </p>
+                  <div className="flex flex-wrap items-center gap-3 shrink-0">
                     <button
                       type="button"
-                      onClick={handleResetParams}
-                      className="inline-flex items-center gap-1.5 text-xs text-[#4B5563] hover:text-[#111827] transition-colors whitespace-nowrap"
+                      onClick={() => void handleReloadParamsConfig()}
+                      disabled={isGenerating || isReloadingParamsConfig}
+                      className="inline-flex items-center gap-1.5 text-xs text-[#4B5563] hover:text-[#111827] disabled:opacity-50 transition-colors whitespace-nowrap"
                     >
-                      <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>初期値に戻す</span>
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${
+                          isReloadingParamsConfig ? 'animate-spin' : ''
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <span>設定を再読込</span>
                     </button>
+                    {isDiffFromConfig && (
+                      <button
+                        type="button"
+                        onClick={handleResetToConfigParams}
+                        disabled={isGenerating}
+                        className="inline-flex items-center gap-1.5 text-xs text-[#0B6E4B] hover:text-[#0F8A5F] disabled:opacity-50 transition-colors whitespace-nowrap"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>設定ファイルの値に戻す</span>
+                      </button>
+                    )}
+                    {isDiffFromNative && (
+                      <button
+                        type="button"
+                        onClick={handleResetToNativeDefaults}
+                        disabled={isGenerating}
+                        className="inline-flex items-center gap-1.5 text-xs text-[#4B5563] hover:text-[#111827] disabled:opacity-50 transition-colors whitespace-nowrap"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>CeVIO初期値に戻す</span>
+                      </button>
+                    )}
                   </div>
-                )}
+                </div>
               </div>
             )}
           </div>
@@ -1905,6 +2053,10 @@ function ParamSlider({
   max,
   step,
   display,
+  nativeDefaultLabel,
+  nativeDefault,
+  configDefault,
+  helperNote,
   disabled,
   onChange,
 }: {
@@ -1915,16 +2067,27 @@ function ParamSlider({
   max: number;
   step: number;
   display: string;
+  nativeDefaultLabel?: string;
+  nativeDefault?: number;
+  configDefault?: number;
+  helperNote?: string;
   disabled: boolean;
   onChange: (val: number) => void;
 }) {
+  const hasConfigOverride =
+    typeof configDefault === 'number' &&
+    typeof nativeDefault === 'number' &&
+    configDefault !== nativeDefault;
+
   return (
-    <div className="space-y-1.5">
-      <div className="flex items-center justify-between text-xs">
+    <div className="space-y-1">
+      <div className="flex items-center justify-between gap-2 text-xs">
         <label htmlFor={id} className="text-[#374151] font-medium">
           {label}
         </label>
-        <span className="font-mono tabular-nums text-[#111827]">{display}</span>
+        <span className="font-mono tabular-nums font-semibold text-[#111827]">
+          {display}
+        </span>
       </div>
       <input
         id={id}
@@ -1937,6 +2100,16 @@ function ParamSlider({
         disabled={disabled}
         className="w-full accent-[#0F8A5F] cursor-pointer"
       />
+      {(nativeDefaultLabel || hasConfigOverride || helperNote) && (
+        <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#6B7280]">
+          <span>{nativeDefaultLabel}</span>
+          {hasConfigOverride ? (
+            <span className="text-[#0B6E4B]">設定値: {configDefault}</span>
+          ) : helperNote ? (
+            <span className="font-sans text-[#9CA3AF]">{helperNote}</span>
+          ) : null}
+        </div>
+      )}
     </div>
   );
 }

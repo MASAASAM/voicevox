@@ -41,13 +41,17 @@ export interface CevioVoiceParams {
   styleValue: number; // 0..100 (default 100)
 }
 
-export const DEFAULT_CEVIO_PARAMS: CevioVoiceParams = {
+export const CEVIO_NATIVE_DEFAULTS: CevioVoiceParams = {
   speed: 50,
   tone: 50,
   toneScale: 50,
   alpha: 50,
   volume: 50,
   styleValue: 100,
+};
+
+export const DEFAULT_CEVIO_PARAMS: CevioVoiceParams = {
+  ...CEVIO_NATIVE_DEFAULTS,
 };
 
 export const DEFAULT_CEVIO_BRIDGE_URL = 'http://127.0.0.1:50031';
@@ -61,11 +65,88 @@ export interface ExternalTtsConnectionConfig {
 export interface CevioPriorityCastRule {
   cast: string;
   styles?: string[];
+  params?: Partial<CevioVoiceParams>;
 }
 
 export interface CevioPriorityConfig {
   priorityCasts: CevioPriorityCastRule[];
   priorityStyles: string[];
+  defaultParams?: Partial<CevioVoiceParams>;
+}
+
+function clampCevioParamValue(raw: unknown): number | undefined {
+  const num =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && raw.trim() !== ''
+        ? Number(raw)
+        : Number.NaN;
+  if (!Number.isFinite(num)) return undefined;
+  return Math.round(Math.min(100, Math.max(0, num)));
+}
+
+function parsePartialCevioParams(
+  raw: unknown
+): Partial<CevioVoiceParams> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  const parsed: Partial<CevioVoiceParams> = {};
+
+  const speed = clampCevioParamValue(obj.speed ?? obj.Speed);
+  if (speed !== undefined) parsed.speed = speed;
+
+  const tone = clampCevioParamValue(obj.tone ?? obj.Tone);
+  if (tone !== undefined) parsed.tone = tone;
+
+  const toneScale = clampCevioParamValue(
+    obj.toneScale ?? obj.ToneScale ?? obj.tone_scale
+  );
+  if (toneScale !== undefined) parsed.toneScale = toneScale;
+
+  const alpha = clampCevioParamValue(obj.alpha ?? obj.Alpha);
+  if (alpha !== undefined) parsed.alpha = alpha;
+
+  const volume = clampCevioParamValue(obj.volume ?? obj.Volume);
+  if (volume !== undefined) parsed.volume = volume;
+
+  const styleValue = clampCevioParamValue(
+    obj.styleValue ?? obj.StyleValue ?? obj.style_value
+  );
+  if (styleValue !== undefined) parsed.styleValue = styleValue;
+
+  return Object.keys(parsed).length > 0 ? parsed : undefined;
+}
+
+export function mergeCevioParams(
+  ...partials: Array<Partial<CevioVoiceParams> | undefined>
+): CevioVoiceParams {
+  const merged: CevioVoiceParams = { ...CEVIO_NATIVE_DEFAULTS };
+  for (const part of partials) {
+    if (!part) continue;
+    if (typeof part.speed === 'number') merged.speed = part.speed;
+    if (typeof part.tone === 'number') merged.tone = part.tone;
+    if (typeof part.toneScale === 'number') merged.toneScale = part.toneScale;
+    if (typeof part.alpha === 'number') merged.alpha = part.alpha;
+    if (typeof part.volume === 'number') merged.volume = part.volume;
+    if (typeof part.styleValue === 'number') merged.styleValue = part.styleValue;
+  }
+  return merged;
+}
+
+export function areCevioParamsEqual(
+  a: CevioVoiceParams,
+  b: CevioVoiceParams
+): boolean {
+  return (
+    a.speed === b.speed &&
+    a.tone === b.tone &&
+    a.toneScale === b.toneScale &&
+    a.alpha === b.alpha &&
+    a.volume === b.volume &&
+    a.styleValue === b.styleValue
+  );
 }
 
 function normalizeCevioName(value: string): string {
@@ -138,6 +219,7 @@ export async function fetchCevioPriorityConfig(
           priorityCasts.push({
             cast: rawName.trim(),
             styles: parseStyleRuleList(obj),
+            params: parsePartialCevioParams(obj.params ?? obj.voiceParams),
           });
         }
       }
@@ -156,7 +238,16 @@ export async function fetchCevioPriorityConfig(
       .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
       .map((s) => s.trim());
 
-    return { priorityCasts, priorityStyles };
+    const defaultParams =
+      data && typeof data === 'object' && !Array.isArray(data)
+        ? parsePartialCevioParams(
+            (data as Record<string, unknown>).defaultParams ??
+              (data as Record<string, unknown>).voiceParams ??
+              (data as Record<string, unknown>).params
+          )
+        : undefined;
+
+    return { priorityCasts, priorityStyles, defaultParams };
   } catch {
     return { priorityCasts: [], priorityStyles: [] };
   }
@@ -217,8 +308,12 @@ export function applyCevioCastPriority(
   orderedSpeakers: ExternalSpeaker[];
   prioritySpeakers: ExternalSpeaker[];
   preferredStyleBySpeakerId: Map<string, string>;
+  preferredParamsBySpeakerId: Map<string, CevioVoiceParams>;
+  resolvedDefaultParams: CevioVoiceParams;
 } {
   const preferredStyleBySpeakerId = new Map<string, string>();
+  const preferredParamsBySpeakerId = new Map<string, CevioVoiceParams>();
+  const resolvedDefaultParams = mergeCevioParams(config.defaultParams);
   const remaining = [...speakers];
   const prioritized: ExternalSpeaker[] = [];
 
@@ -245,6 +340,10 @@ export function applyCevioCastPriority(
       if (preferredStyleId !== null) {
         preferredStyleBySpeakerId.set(updatedSpeaker.id, preferredStyleId);
       }
+      preferredParamsBySpeakerId.set(
+        updatedSpeaker.id,
+        mergeCevioParams(config.defaultParams, rule.params)
+      );
     }
   }
 
@@ -257,6 +356,7 @@ export function applyCevioCastPriority(
     if (preferredStyleId !== null) {
       preferredStyleBySpeakerId.set(sp.id, preferredStyleId);
     }
+    preferredParamsBySpeakerId.set(sp.id, resolvedDefaultParams);
     return {
       ...sp,
       styles: orderedStyles,
@@ -267,6 +367,8 @@ export function applyCevioCastPriority(
     orderedSpeakers: [...prioritized, ...orderedRemaining],
     prioritySpeakers: prioritized,
     preferredStyleBySpeakerId,
+    preferredParamsBySpeakerId,
+    resolvedDefaultParams,
   };
 }
 

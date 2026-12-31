@@ -1,6 +1,23 @@
 {
+  "cevioNativeDefaults": {
+    "description": "CeVIO AI 本来の初期値（参照用）: 話す速さ・高さ・抑揚・声質・大きさ = 50 / 選択スタイルの強さ = 100",
+    "speed": 50,
+    "tone": 50,
+    "toneScale": 50,
+    "alpha": 50,
+    "volume": 50,
+    "styleValue": 100
+  },
+  "defaultParams": {
+    "speed": 50,
+    "tone": 50,
+    "toneScale": 50,
+    "alpha": 50,
+    "volume": 50,
+    "styleValue": 100
+  },
   "priorityCasts": [
-    { "cast": "小春六花", "style": "哀しみ" },
+    { "cast": "小春六花", "style": "嬉しい" },
     { "cast": "さとうささら", "style": "普通" },
     { "cast": "夏色花梨", "style": "普通" },
     { "cast": "花隈千冬", "style": "普通" },
@@ -11,10 +28,10 @@
     { "cast": "タカハシ", "style": "普通" }
   ],
   "priorityStyles": [
-    "哀しみ",
+    "嬉しい",
     "標準",
     "怒り",
     "落ち着き",
-    "嬉しい"
+    "哀しみ"
   ]
 }
