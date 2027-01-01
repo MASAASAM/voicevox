@@ -3640,6 +3640,9 @@ async function startServer() {
     '/health': 'GET',
     '/speakers': 'GET',
     '/synthesize': 'POST',
+    '/speech/start': 'POST',
+    '/speech/poll': 'POST',
+    '/speech/stop': 'POST',
   };
 
   function clampNum(value: unknown, min: number, max: number, fallback: number): number {
@@ -4928,6 +4931,578 @@ try {
       res.off('close', onClientClose);
       await fs.rm(outDir, { recursive: true, force: true }).catch(() => {});
     }
+  });
+
+  // --- Windows OS built-in background speech recognition (System.Speech) for CeVIO AI ---
+
+  interface WinSpeechEvent {
+    seq: number;
+    text: string;
+    confidence: number;
+  }
+
+  interface WinSpeechSession {
+    child: ReturnType<typeof spawn>;
+    tempDir: string;
+    stopFilePath: string;
+    active: boolean;
+    engine: string;
+    recognizerName: string;
+    interim: string;
+    error: string | null;
+    seq: number;
+    events: WinSpeechEvent[];
+  }
+
+  let activeWinSpeechSession: WinSpeechSession | null = null;
+
+  async function stopLocalWinSpeechSession(): Promise<void> {
+    const session = activeWinSpeechSession;
+    activeWinSpeechSession = null;
+    if (!session) return;
+
+    session.active = false;
+    try {
+      await fs.writeFile(session.stopFilePath, 'stop', 'utf8');
+    } catch {
+      // ignore if temp dir already removed
+    }
+
+    await new Promise<void>((resolve) => {
+      if (session.child.exitCode !== null || session.child.killed) {
+        resolve();
+        return;
+      }
+      const killTimer = setTimeout(() => {
+        try {
+          session.child.kill();
+        } catch {
+          // ignore
+        }
+        resolve();
+      }, 600);
+      session.child.once('exit', () => {
+        clearTimeout(killTimer);
+        resolve();
+      });
+    });
+
+    await fs.rm(session.tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+
+  process.once('exit', () => {
+    if (activeWinSpeechSession) {
+      try {
+        activeWinSpeechSession.child.kill();
+      } catch {
+        // ignore
+      }
+      activeWinSpeechSession = null;
+    }
+  });
+
+  const WIN_SPEECH_WORKER_PS = `
+param([string]$Lang, [int]$EndSilenceMs, [string]$StopFile)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+
+function Emit-Json($Obj) {
+  $line = $Obj | ConvertTo-Json -Depth 5 -Compress
+  [Console]::Out.WriteLine($line)
+  [Console]::Out.Flush()
+}
+
+$csCode = @'
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Speech.Recognition;
+
+public class VvSpeechEventItem
+{
+    public int Seq;
+    public string Text;
+    public float Confidence;
+}
+
+public class VvSpeechPollSnapshot
+{
+    public bool Active;
+    public string Engine;
+    public string RecognizerName;
+    public string Interim;
+    public string Error;
+    public int NextCursor;
+    public VvSpeechEventItem[] Events;
+}
+
+public class VvWinSpeechRunner
+{
+    private static readonly object _lock = new object();
+    private static SpeechRecognitionEngine _engine = null;
+    private static bool _running = false;
+    private static string _recognizerName = "";
+    private static string _interim = "";
+    private static string _lastError = "";
+    private static int _seq = 0;
+    private static List<VvSpeechEventItem> _events = new List<VvSpeechEventItem>();
+
+    public static string Start(string lang, int endSilenceMs)
+    {
+        Stop();
+        lock (_lock)
+        {
+            _interim = "";
+            _lastError = "";
+            _seq = 0;
+            _events.Clear();
+
+            RecognizerInfo selected = null;
+            var installed = SpeechRecognitionEngine.InstalledRecognizers();
+            if (installed == null || installed.Count == 0)
+            {
+                throw new InvalidOperationException("Windows の音声認識エンジンが見つかりません。Windows 設定 → 時刻と言語 → 言語と地域 → 日本語 → 言語のオプション から「音声認識」をインストールしてください。");
+            }
+
+            string target = string.IsNullOrEmpty(lang) ? "ja-JP" : lang;
+            string prefix = target.Split('-')[0];
+
+            for (int i = 0; i < installed.Count; i++)
+            {
+                var info = installed[i];
+                if (info.Culture != null && string.Equals(info.Culture.Name, target, StringComparison.OrdinalIgnoreCase))
+                {
+                    selected = info;
+                    break;
+                }
+            }
+            if (selected == null)
+            {
+                for (int i = 0; i < installed.Count; i++)
+                {
+                    var info = installed[i];
+                    if (info.Culture != null && string.Equals(info.Culture.TwoLetterISOLanguageName, prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        selected = info;
+                        break;
+                    }
+                }
+            }
+            if (selected == null)
+            {
+                throw new InvalidOperationException("日本語 (" + target + ") の Windows 音声認識パックが見つかりません。Windows 設定 → 時刻と言語 → 言語と地域 → 日本語 → 言語のオプション から「音声認識」をインストールしてください。");
+            }
+
+            var rec = new SpeechRecognitionEngine(selected);
+            try
+            {
+                rec.InitialSilenceTimeout = TimeSpan.Zero;
+                rec.BabbleTimeout = TimeSpan.Zero;
+                int clampedSilence = Math.Max(250, Math.Min(3000, endSilenceMs));
+                rec.EndSilenceTimeout = TimeSpan.FromMilliseconds(clampedSilence);
+                rec.EndSilenceTimeoutAmbiguous = TimeSpan.FromMilliseconds(clampedSilence + 200);
+
+                var grammar = new DictationGrammar();
+                rec.LoadGrammar(grammar);
+
+                try
+                {
+                    rec.SetInputToDefaultAudioDevice();
+                }
+                catch (Exception micEx)
+                {
+                    throw new InvalidOperationException("Windows の既定のマイクデバイスを開けませんでした。マイクの接続と Windows プライバシー設定（マイクアクセス）を確認してください。(" + micEx.Message + ")");
+                }
+
+                rec.SpeechHypothesized += OnHypothesized;
+                rec.SpeechRecognized += OnRecognized;
+                rec.SpeechRecognitionRejected += OnRejected;
+                rec.RecognizeCompleted += OnCompleted;
+
+                _engine = rec;
+                _recognizerName = selected.Description;
+                _running = true;
+                rec.RecognizeAsync(RecognizeMode.Multiple);
+                return _recognizerName;
+            }
+            catch
+            {
+                try { rec.Dispose(); } catch { }
+                _engine = null;
+                _running = false;
+                throw;
+            }
+        }
+    }
+
+    private static void OnHypothesized(object sender, SpeechHypothesizedEventArgs e)
+    {
+        if (e == null || e.Result == null) return;
+        string text = e.Result.Text;
+        if (string.IsNullOrWhiteSpace(text)) return;
+        lock (_lock)
+        {
+            if (!_running) return;
+            _interim = text.Trim();
+        }
+    }
+
+    private static void OnRecognized(object sender, SpeechRecognizedEventArgs e)
+    {
+        lock (_lock)
+        {
+            if (!_running) return;
+            _interim = "";
+            if (e == null || e.Result == null) return;
+            string text = e.Result.Text;
+            if (string.IsNullOrWhiteSpace(text)) return;
+            if (e.Result.Confidence < 0.15f) return;
+            _seq++;
+            var item = new VvSpeechEventItem();
+            item.Seq = _seq;
+            item.Text = text.Trim();
+            item.Confidence = e.Result.Confidence;
+            _events.Add(item);
+            if (_events.Count > 200)
+            {
+                _events.RemoveRange(0, _events.Count - 200);
+            }
+        }
+    }
+
+    private static void OnRejected(object sender, SpeechRecognitionRejectedEventArgs e)
+    {
+        lock (_lock)
+        {
+            _interim = "";
+        }
+    }
+
+    private static void OnCompleted(object sender, RecognizeCompletedEventArgs e)
+    {
+        lock (_lock)
+        {
+            if (!_running) return;
+            if (e != null && e.Error != null)
+            {
+                _lastError = e.Error.Message;
+                _running = false;
+            }
+        }
+    }
+
+    public static VvSpeechPollSnapshot Poll(int cursor)
+    {
+        lock (_lock)
+        {
+            var list = new List<VvSpeechEventItem>();
+            for (int i = 0; i < _events.Count; i++)
+            {
+                if (_events[i].Seq > cursor)
+                {
+                    list.Add(_events[i]);
+                }
+            }
+            var snap = new VvSpeechPollSnapshot();
+            snap.Active = _running;
+            snap.Engine = "system-speech";
+            snap.RecognizerName = _recognizerName;
+            snap.Interim = _interim;
+            snap.Error = _lastError;
+            snap.NextCursor = _seq;
+            snap.Events = list.ToArray();
+            return snap;
+        }
+    }
+
+    public static void Stop()
+    {
+        SpeechRecognitionEngine toDispose = null;
+        lock (_lock)
+        {
+            _running = false;
+            _interim = "";
+            toDispose = _engine;
+            _engine = null;
+        }
+        if (toDispose != null)
+        {
+            try { toDispose.RecognizeAsyncCancel(); } catch { }
+            try { toDispose.Dispose(); } catch { }
+        }
+    }
+}
+'@
+
+try {
+  Add-Type -TypeDefinition $csCode -ReferencedAssemblies "System.Speech"
+  $recName = [VvWinSpeechRunner]::Start($Lang, $EndSilenceMs)
+  Emit-Json @{ type = "ready"; engine = "system-speech"; recognizerName = $recName }
+
+  $cursor = 0
+  $lastInterim = ""
+  while ($true) {
+    if (Test-Path -LiteralPath $StopFile) { break }
+    $snap = [VvWinSpeechRunner]::Poll($cursor)
+    foreach ($ev in $snap.Events) {
+      Emit-Json @{ type = "final"; seq = $ev.Seq; text = $ev.Text; confidence = [Math]::Round([double]$ev.Confidence, 3) }
+      $cursor = $ev.Seq
+    }
+    if ($snap.Interim -ne $lastInterim) {
+      Emit-Json @{ type = "interim"; text = $snap.Interim }
+      $lastInterim = $snap.Interim
+    }
+    if (-not $snap.Active) {
+      if (-not [string]::IsNullOrWhiteSpace($snap.Error)) {
+        Emit-Json @{ type = "error"; error = $snap.Error }
+      }
+      break
+    }
+    Start-Sleep -Milliseconds 120
+  }
+} catch {
+  $msg = $_.Exception.Message
+  if ($_.Exception.InnerException) {
+    $msg = "$msg ($($_.Exception.InnerException.Message))"
+  }
+  Emit-Json @{ type = "error"; error = $msg }
+} finally {
+  try { [VvWinSpeechRunner]::Stop() } catch {}
+}
+`;
+
+  app.post('/api/cevio/local/speech/start', async (req: Request, res: Response) => {
+    if (process.platform !== 'win32') {
+      res.status(400).json({
+        error:
+          'Windows 標準音声認識の直接実行は Windows 環境のみ対応しています。クラウド環境からは Windows 側で最新の cevio-bridge.ps1 を起動し、ブリッジ経由で接続してください。',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawLang = typeof body.lang === 'string' ? body.lang.trim() : 'ja-JP';
+    const lang = /^[a-zA-Z]{2,3}-[a-zA-Z]{2,4}$/.test(rawLang) ? rawLang : 'ja-JP';
+    const endSilenceMs = Math.round(clampNum(body.endSilenceMs, 250, 3000, 700));
+
+    await stopLocalWinSpeechSession();
+
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vv-win-speech-'));
+    const scriptPath = path.join(tempDir, 'speech.ps1');
+    const stopFilePath = path.join(tempDir, 'stop.flag');
+
+    try {
+      await fs.writeFile(scriptPath, `\uFEFF${WIN_SPEECH_WORKER_PS}`, 'utf8');
+      const psExe = resolveWindowsPowerShellExe();
+      const child = spawn(
+        psExe,
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-STA',
+          '-File',
+          scriptPath,
+          '-Lang',
+          lang,
+          '-EndSilenceMs',
+          String(endSilenceMs),
+          '-StopFile',
+          stopFilePath,
+        ],
+        {
+          cwd: tempDir,
+          shell: false,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }
+      );
+
+      const session: WinSpeechSession = {
+        child,
+        tempDir,
+        stopFilePath,
+        active: false,
+        engine: 'system-speech',
+        recognizerName: '',
+        interim: '',
+        error: null,
+        seq: 0,
+        events: [],
+      };
+      activeWinSpeechSession = session;
+
+      let stdoutBuf = '';
+      let stderrBuf = '';
+      let readySettled = false;
+
+      const readyPromise = new Promise<{
+        ok: boolean;
+        engine?: string;
+        recognizerName?: string;
+        error?: string;
+      }>((resolve) => {
+        const readyTimer = setTimeout(() => {
+          if (readySettled) return;
+          readySettled = true;
+          resolve({
+            ok: false,
+            error: 'Windows 標準音声認識の起動がタイムアウトしました。マイク設定を確認してください。',
+          });
+        }, 12000);
+
+        const settle = (result: {
+          ok: boolean;
+          engine?: string;
+          recognizerName?: string;
+          error?: string;
+        }) => {
+          if (readySettled) return;
+          readySettled = true;
+          clearTimeout(readyTimer);
+          resolve(result);
+        };
+
+        child.stdout?.setEncoding('utf8');
+        child.stdout?.on('data', (chunk: string) => {
+          stdoutBuf += chunk;
+          const lines = stdoutBuf.split(/\r?\n/);
+          stdoutBuf = lines.pop() ?? '';
+          for (const rawLine of lines) {
+            const trimmed = rawLine.replace(/^\uFEFF/, '').trim();
+            if (!trimmed) continue;
+            let ev: Record<string, unknown>;
+            try {
+              ev = JSON.parse(trimmed) as Record<string, unknown>;
+            } catch {
+              continue;
+            }
+            if (ev.type === 'ready') {
+              session.active = true;
+              session.engine =
+                typeof ev.engine === 'string' ? ev.engine : 'system-speech';
+              session.recognizerName =
+                typeof ev.recognizerName === 'string' ? ev.recognizerName : '';
+              settle({
+                ok: true,
+                engine: session.engine,
+                recognizerName: session.recognizerName,
+              });
+            } else if (ev.type === 'interim') {
+              session.interim = typeof ev.text === 'string' ? ev.text : '';
+            } else if (ev.type === 'final') {
+              const text = typeof ev.text === 'string' ? ev.text.trim() : '';
+              if (text) {
+                session.seq += 1;
+                session.interim = '';
+                session.events.push({
+                  seq: session.seq,
+                  text,
+                  confidence:
+                    typeof ev.confidence === 'number' ? ev.confidence : 0,
+                });
+                if (session.events.length > 200) {
+                  session.events.splice(0, session.events.length - 200);
+                }
+              }
+            } else if (ev.type === 'error') {
+              const msg =
+                typeof ev.error === 'string' && ev.error
+                  ? ev.error
+                  : 'Windows 標準音声認識でエラーが発生しました。';
+              session.error = msg;
+              session.active = false;
+              settle({ ok: false, error: msg });
+            }
+          }
+        });
+
+        child.stderr?.setEncoding('utf8');
+        child.stderr?.on('data', (chunk: string) => {
+          stderrBuf = (stderrBuf + chunk).slice(-1000);
+        });
+
+        child.once('error', (err) => {
+          session.active = false;
+          session.error = err.message;
+          settle({ ok: false, error: `音声認識プロセスの起動に失敗しました: ${err.message}` });
+        });
+
+        child.once('exit', (code) => {
+          session.active = false;
+          if (!readySettled) {
+            const detail = stderrBuf.trim();
+            settle({
+              ok: false,
+              error:
+                session.error ||
+                (detail
+                  ? `Windows 標準音声認識の起動に失敗しました: ${detail}`
+                  : `Windows 標準音声認識が終了しました (code ${code ?? 'unknown'})。`),
+            });
+          }
+        });
+      });
+
+      const result = await readyPromise;
+      if (!result.ok) {
+        await stopLocalWinSpeechSession();
+        res.status(502).json({
+          error: result.error || 'Windows 標準音声認識の開始に失敗しました。',
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        engine: result.engine ?? 'system-speech',
+        recognizerName: result.recognizerName ?? '',
+      });
+    } catch (err) {
+      await stopLocalWinSpeechSession();
+      res.status(502).json({
+        error:
+          err instanceof Error
+            ? `Windows 標準音声認識の開始に失敗しました: ${err.message}`
+            : 'Windows 標準音声認識の開始に失敗しました。',
+      });
+    }
+  });
+
+  app.post('/api/cevio/local/speech/poll', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawCursor = Number(body.cursor);
+    const cursor =
+      Number.isFinite(rawCursor) && rawCursor >= 0 ? Math.floor(rawCursor) : 0;
+
+    const session = activeWinSpeechSession;
+    if (!session) {
+      res.json({
+        active: false,
+        engine: 'system-speech',
+        recognizerName: '',
+        interim: '',
+        error: null,
+        nextCursor: cursor,
+        events: [],
+      });
+      return;
+    }
+
+    res.json({
+      active: session.active,
+      engine: session.engine,
+      recognizerName: session.recognizerName,
+      interim: session.interim,
+      error: session.error,
+      nextCursor: session.seq,
+      events: session.events.filter((ev) => ev.seq > cursor),
+    });
+  });
+
+  app.post('/api/cevio/local/speech/stop', async (_req: Request, res: Response) => {
+    await stopLocalWinSpeechSession();
+    res.json({ ok: true });
   });
 
   // --- VoiSona Talk REST API integration (default http://127.0.0.1:32766/api/talk/v1/) ---

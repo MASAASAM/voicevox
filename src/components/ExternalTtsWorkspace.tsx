@@ -5,8 +5,10 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type CompositionEvent,
   type DragEvent,
   type FormEvent,
+  type KeyboardEvent,
 } from 'react';
 import {
   AlertCircle,
@@ -20,6 +22,7 @@ import {
   FileText,
   FileUp,
   Film,
+  Keyboard,
   Layers,
   Link2,
   Loader2,
@@ -29,6 +32,7 @@ import {
   Radio,
   RefreshCw,
   RotateCcw,
+  Send,
   SlidersHorizontal,
   Square,
   Terminal,
@@ -62,6 +66,9 @@ import {
   fetchCevioSpeakers,
   fetchExternalTtsCapabilities,
   mergeCevioParams,
+  pollWindowsSpeechRecognition,
+  startWindowsSpeechRecognition,
+  stopWindowsSpeechRecognition,
   synthesizeCevioBatchLocal,
   synthesizeCevioSpeech,
   type CevioVoiceParams,
@@ -180,7 +187,69 @@ interface StreamUtteranceItem {
   createdAt: string;
 }
 
+type VoiceInputMethod = 'win-h' | 'win-speech' | 'web-speech';
+
 const CEVIO_OUTPUT_DEVICE_STORAGE_KEY = 'vv-studio-cevio-output-device-id';
+const CEVIO_VOICE_METHOD_STORAGE_KEY = 'vv-studio-cevio-voice-method';
+const WIN_H_SENTENCE_END_REGEX = /[。！？!?\n]/;
+
+function parseStoredVoiceInputMethod(): VoiceInputMethod {
+  if (typeof window === 'undefined') return 'win-h';
+  try {
+    const raw = window.localStorage.getItem(CEVIO_VOICE_METHOD_STORAGE_KEY);
+    if (raw === 'win-h' || raw === 'win-speech' || raw === 'web-speech') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return 'win-h';
+}
+
+function isSpeakableText(text: string): boolean {
+  const stripped = text
+    .replace(/[\s\u3000、。,.!?！？「」『』（）()・…―ー\-]/g, '')
+    .trim();
+  return stripped.length > 0;
+}
+
+function extractCompletedWinHSentences(raw: string): {
+  completed: string[];
+  remainder: string;
+} {
+  if (!raw) return { completed: [], remainder: '' };
+  const matches = Array.from(raw.matchAll(/[。！？!?\n]+/g));
+  if (matches.length === 0) {
+    return { completed: [], remainder: raw };
+  }
+  const last = matches[matches.length - 1];
+  const splitIdx = (last.index ?? 0) + last[0].length;
+  const head = raw.slice(0, splitIdx);
+  const remainder = raw.slice(splitIdx);
+  const completed = head
+    .split(/(?<=[。！？!?\n])/)
+    .map((part) => part.replace(/\r?\n/g, ' ').trim())
+    .filter((part) => part.length > 0 && isSpeakableText(part));
+  return { completed, remainder };
+}
+
+function delayMs(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 function isSetSinkIdSupported(): boolean {
   return (
@@ -273,7 +342,14 @@ export function ExternalTtsWorkspace({
   const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Voice input (Web Speech API) states & refs
+  // Voice input method ('win-h' | 'win-speech' | 'web-speech') & states
+  const [voiceInputMethod, setVoiceInputMethod] = useState<VoiceInputMethod>(
+    () => parseStoredVoiceInputMethod()
+  );
+  const voiceInputMethodRef = useRef<VoiceInputMethod>(voiceInputMethod);
+  const [isWinHTextBoxReady, setIsWinHTextBoxReady] = useState<boolean>(false);
+  const mainTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
   const [isVoiceInputActive, setIsVoiceInputActive] = useState<boolean>(false);
   const [voiceInputError, setVoiceInputError] = useState<string | null>(null);
   const [voiceNewlinePerUtterance, setVoiceNewlinePerUtterance] =
@@ -288,6 +364,25 @@ export function ExternalTtsWorkspace({
     () => getSpeechRecognitionConstructor() !== null,
     []
   );
+
+  // Win + H live streaming capture states & refs
+  const [winHStreamBuffer, setWinHStreamBuffer] = useState<string>('');
+  const winHStreamBufferRef = useRef<string>('');
+  const winHStreamInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const [isWinHInputFocused, setIsWinHInputFocused] = useState<boolean>(false);
+  const [winHPauseMs, setWinHPauseMs] = useState<number>(800);
+  const winHPauseMsRef = useRef<number>(800);
+  const isWinHComposingRef = useRef<boolean>(false);
+  const winHFlushTimerRef = useRef<number | null>(null);
+
+  // Windows OS built-in background speech recognition (System.Speech) states & refs
+  const [winSpeechRecognizerName, setWinSpeechRecognizerName] =
+    useState<string>('');
+  const [isStartingWinSpeech, setIsStartingWinSpeech] =
+    useState<boolean>(false);
+  const winSpeechVoiceAbortRef = useRef<AbortController | null>(null);
+  const winSpeechStreamAbortRef = useRef<AbortController | null>(null);
+  const winSpeechActiveSessionRef = useRef<'none' | 'voice' | 'stream'>('none');
 
   // External audio output device selection & live streaming ('配信') states
   const supportsSinkId = useMemo(() => isSetSinkIdSupported(), []);
@@ -441,6 +536,27 @@ export function ExternalTtsWorkspace({
     voiceNewlineRef.current = voiceNewlinePerUtterance;
   }, [voiceNewlinePerUtterance]);
 
+  useEffect(() => {
+    voiceInputMethodRef.current = voiceInputMethod;
+    try {
+      window.localStorage.setItem(
+        CEVIO_VOICE_METHOD_STORAGE_KEY,
+        voiceInputMethod
+      );
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+    if (voiceInputMethod !== 'win-h') {
+      setIsWinHTextBoxReady(false);
+    }
+    setVoiceInputError(null);
+    setStreamError(null);
+  }, [voiceInputMethod]);
+
+  useEffect(() => {
+    winHPauseMsRef.current = winHPauseMs;
+  }, [winHPauseMs]);
+
   const refreshAudioOutputDevices = useCallback(
     async (requestMicPermission = false): Promise<boolean> => {
       if (
@@ -578,6 +694,18 @@ export function ExternalTtsWorkspace({
         }
       }
     }
+
+    if (winSpeechVoiceAbortRef.current) {
+      winSpeechVoiceAbortRef.current.abort();
+      winSpeechVoiceAbortRef.current = null;
+    }
+    if (winSpeechActiveSessionRef.current === 'voice') {
+      winSpeechActiveSessionRef.current = 'none';
+      void stopWindowsSpeechRecognition(currentConfigRef.current);
+    }
+
+    setIsStartingWinSpeech(false);
+    setIsWinHTextBoxReady(false);
     setIsVoiceInputActive(false);
   }, []);
 
@@ -701,16 +829,158 @@ export function ExternalTtsWorkspace({
     []
   );
 
-  const handleToggleVoiceInput = useCallback(() => {
-    if (isVoiceInputActive || shouldContinueVoiceRef.current) {
+  const startWinSpeechVoiceInputLoop = useCallback(
+    async (abortController: AbortController) => {
+      let cursor = 0;
+      let consecutiveErrors = 0;
+      while (!abortController.signal.aborted && shouldContinueVoiceRef.current) {
+        try {
+          const poll = await pollWindowsSpeechRecognition(
+            currentConfigRef.current,
+            cursor,
+            abortController.signal
+          );
+          if (abortController.signal.aborted || !shouldContinueVoiceRef.current) {
+            break;
+          }
+          consecutiveErrors = 0;
+          cursor = poll.nextCursor;
+
+          let updated = false;
+          for (const ev of poll.events) {
+            const trimmed = ev.text.trim();
+            if (trimmed) {
+              voiceConfirmedTextRef.current = appendVoiceSegment(
+                voiceConfirmedTextRef.current,
+                trimmed,
+                voiceNewlineRef.current
+              );
+              updated = true;
+            }
+          }
+
+          const interimText = poll.interim.trim();
+          const nextDisplay = interimText
+            ? appendVoiceSegment(
+                voiceConfirmedTextRef.current,
+                interimText,
+                voiceNewlineRef.current
+              )
+            : voiceConfirmedTextRef.current;
+
+          if (updated || nextDisplay !== latestTextInputRef.current) {
+            latestTextInputRef.current = nextDisplay;
+            setTextInput(nextDisplay);
+            setLoadedFileName(null);
+          }
+
+          if (!poll.active) {
+            if (poll.error) {
+              setVoiceInputError(poll.error);
+            }
+            stopVoiceInput();
+            break;
+          }
+        } catch (err) {
+          if (abortController.signal.aborted || !shouldContinueVoiceRef.current) {
+            break;
+          }
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= 5) {
+            setVoiceInputError(
+              err instanceof Error
+                ? err.message
+                : 'Windows 標準音声認識との通信が切断されました。'
+            );
+            stopVoiceInput();
+            break;
+          }
+        }
+        await delayMs(200, abortController.signal);
+      }
+    },
+    [stopVoiceInput]
+  );
+
+  const handleToggleVoiceInput = useCallback(async () => {
+    const method = voiceInputMethodRef.current;
+
+    if (method === 'win-h') {
+      if (isWinHTextBoxReady) {
+        setIsWinHTextBoxReady(false);
+        return;
+      }
+      setVoiceInputError(null);
+      setIsWinHTextBoxReady(true);
+
+      const current = latestTextInputRef.current;
+      if (current && !current.endsWith('\n') && voiceNewlineRef.current) {
+        const nextVal = `${current}\n`;
+        latestTextInputRef.current = nextVal;
+        voiceConfirmedTextRef.current = nextVal;
+        setTextInput(nextVal);
+      }
+
+      window.requestAnimationFrame(() => {
+        const el = mainTextareaRef.current;
+        if (el) {
+          el.focus();
+          const len = el.value.length;
+          try {
+            el.setSelectionRange(len, len);
+          } catch {
+            // Ignore selection errors
+          }
+        }
+      });
+      return;
+    }
+
+    if (isVoiceInputActive || shouldContinueVoiceRef.current || isStartingWinSpeech) {
       stopVoiceInput();
+      return;
+    }
+
+    if (method === 'win-speech') {
+      setVoiceInputError(null);
+      setIsStartingWinSpeech(true);
+      const abortController = new AbortController();
+      winSpeechVoiceAbortRef.current = abortController;
+      try {
+        const started = await startWindowsSpeechRecognition(
+          currentConfigRef.current,
+          { lang: 'ja-JP', endSilenceMs: 700 },
+          abortController.signal
+        );
+        if (abortController.signal.aborted) {
+          void stopWindowsSpeechRecognition(currentConfigRef.current);
+          return;
+        }
+        winSpeechActiveSessionRef.current = 'voice';
+        setWinSpeechRecognizerName(started.recognizerName);
+        voiceConfirmedTextRef.current = latestTextInputRef.current;
+        shouldContinueVoiceRef.current = true;
+        setIsVoiceInputActive(true);
+        void startWinSpeechVoiceInputLoop(abortController);
+      } catch (err) {
+        if (!abortController.signal.aborted) {
+          setVoiceInputError(
+            err instanceof Error
+              ? err.message
+              : 'Windows 標準音声認識を開始できませんでした。'
+          );
+        }
+        winSpeechActiveSessionRef.current = 'none';
+      } finally {
+        setIsStartingWinSpeech(false);
+      }
       return;
     }
 
     const Ctor = getSpeechRecognitionConstructor();
     if (!Ctor) {
       setVoiceInputError(
-        'お使いのブラウザは音声入力（Web Speech API）に対応していません。Chrome / Edge 等の対応ブラウザをご利用ください。'
+        'お使いのブラウザは音声入力（Web Speech API）に対応していません。Chrome / Edge をご利用いただくか、音声入力方式を「Win + H」または「Windows 標準認識」に切り替えてください。'
       );
       return;
     }
@@ -719,7 +989,14 @@ export function ExternalTtsWorkspace({
     voiceConfirmedTextRef.current = latestTextInputRef.current;
     shouldContinueVoiceRef.current = true;
     spawnVoiceRecognition(Ctor);
-  }, [isVoiceInputActive, spawnVoiceRecognition, stopVoiceInput]);
+  }, [
+    isStartingWinSpeech,
+    isVoiceInputActive,
+    isWinHTextBoxReady,
+    spawnVoiceRecognition,
+    startWinSpeechVoiceInputLoop,
+    stopVoiceInput,
+  ]);
 
   useEffect(() => {
     if (isGenerating || isTesting || isStreaming) {
@@ -776,7 +1053,10 @@ export function ExternalTtsWorkspace({
           continue;
         }
 
-        if (streamPauseMicOnPlayRef.current) {
+        if (
+          streamPauseMicOnPlayRef.current &&
+          voiceInputMethodRef.current === 'web-speech'
+        ) {
           isMicPausedForPlaybackRef.current = true;
           stopStreamRecognitionOnly();
           setStreamInterimText('');
@@ -857,9 +1137,11 @@ export function ExternalTtsWorkspace({
         streamPlayQueueRef.current.length === 0
       ) {
         isMicPausedForPlaybackRef.current = false;
-        const Ctor = getSpeechRecognitionConstructor();
-        if (Ctor && spawnStreamRecognitionRef.current) {
-          spawnStreamRecognitionRef.current(Ctor);
+        if (voiceInputMethodRef.current === 'web-speech') {
+          const Ctor = getSpeechRecognitionConstructor();
+          if (Ctor && spawnStreamRecognitionRef.current) {
+            spawnStreamRecognitionRef.current(Ctor);
+          }
         }
       }
     }
@@ -956,10 +1238,141 @@ export function ExternalTtsWorkspace({
     [drainStreamSynthQueue]
   );
 
+  const clearWinHFlushTimer = useCallback(() => {
+    if (winHFlushTimerRef.current !== null) {
+      window.clearTimeout(winHFlushTimerRef.current);
+      winHFlushTimerRef.current = null;
+    }
+  }, []);
+
+  const flushWinHBuffer = useCallback(
+    (forceAll: boolean) => {
+      clearWinHFlushTimer();
+      if (!isStreamingRef.current || isWinHComposingRef.current) return;
+
+      const current = winHStreamBufferRef.current;
+      if (!current) return;
+
+      if (forceAll) {
+        const parts = current
+          .split(/(?<=[。！？!?\n])/)
+          .map((p) => p.replace(/\r?\n/g, ' ').trim())
+          .filter((p) => p.length > 0 && isSpeakableText(p));
+        winHStreamBufferRef.current = '';
+        setWinHStreamBuffer('');
+        for (const part of parts) {
+          enqueueStreamUtterance(part);
+        }
+        return;
+      }
+
+      const { completed, remainder } = extractCompletedWinHSentences(current);
+      if (completed.length > 0) {
+        winHStreamBufferRef.current = remainder;
+        setWinHStreamBuffer(remainder);
+        for (const sentence of completed) {
+          enqueueStreamUtterance(sentence);
+        }
+        if (remainder.trim() && isSpeakableText(remainder)) {
+          winHFlushTimerRef.current = window.setTimeout(() => {
+            winHFlushTimerRef.current = null;
+            flushWinHBuffer(true);
+          }, winHPauseMsRef.current);
+        }
+      } else if (!isSpeakableText(current)) {
+        // Discard stray trailing punctuation committed by Windows 11 auto-punctuation
+        winHStreamBufferRef.current = '';
+        setWinHStreamBuffer('');
+      }
+    },
+    [clearWinHFlushTimer, enqueueStreamUtterance]
+  );
+
+  const scheduleWinHFlush = useCallback(
+    (nextValue: string) => {
+      clearWinHFlushTimer();
+      if (!isStreamingRef.current || isWinHComposingRef.current) return;
+      if (!nextValue) return;
+
+      if (WIN_H_SENTENCE_END_REGEX.test(nextValue)) {
+        winHFlushTimerRef.current = window.setTimeout(() => {
+          winHFlushTimerRef.current = null;
+          flushWinHBuffer(false);
+        }, 150);
+        return;
+      }
+
+      if (isSpeakableText(nextValue)) {
+        winHFlushTimerRef.current = window.setTimeout(() => {
+          winHFlushTimerRef.current = null;
+          flushWinHBuffer(true);
+        }, winHPauseMsRef.current);
+      }
+    },
+    [clearWinHFlushTimer, flushWinHBuffer]
+  );
+
+  const handleWinHStreamChange = useCallback(
+    (e: ChangeEvent<HTMLTextAreaElement>) => {
+      const nextVal = e.target.value;
+      winHStreamBufferRef.current = nextVal;
+      setWinHStreamBuffer(nextVal);
+      if (!isWinHComposingRef.current) {
+        scheduleWinHFlush(nextVal);
+      }
+    },
+    [scheduleWinHFlush]
+  );
+
+  const handleWinHCompositionStart = useCallback(() => {
+    isWinHComposingRef.current = true;
+    clearWinHFlushTimer();
+  }, [clearWinHFlushTimer]);
+
+  const handleWinHCompositionEnd = useCallback(
+    (e: CompositionEvent<HTMLTextAreaElement>) => {
+      isWinHComposingRef.current = false;
+      const latest = e.currentTarget.value;
+      winHStreamBufferRef.current = latest;
+      setWinHStreamBuffer(latest);
+      scheduleWinHFlush(latest);
+    },
+    [scheduleWinHFlush]
+  );
+
+  const handleWinHKeyDown = useCallback(
+    (e: KeyboardEvent<HTMLTextAreaElement>) => {
+      if (
+        e.key === 'Enter' &&
+        !e.shiftKey &&
+        !e.nativeEvent.isComposing &&
+        !isWinHComposingRef.current
+      ) {
+        e.preventDefault();
+        flushWinHBuffer(true);
+      }
+    },
+    [flushWinHBuffer]
+  );
+
   const stopStreaming = useCallback(() => {
     isStreamingRef.current = false;
     isMicPausedForPlaybackRef.current = false;
     stopStreamRecognitionOnly();
+    clearWinHFlushTimer();
+    isWinHComposingRef.current = false;
+    winHStreamBufferRef.current = '';
+    setWinHStreamBuffer('');
+    setIsWinHInputFocused(false);
+
+    if (winSpeechStreamAbortRef.current) {
+      winSpeechStreamAbortRef.current.abort();
+      winSpeechStreamAbortRef.current = null;
+    }
+    if (winSpeechActiveSessionRef.current === 'stream') {
+      winSpeechActiveSessionRef.current = 'none';
+      void stopWindowsSpeechRecognition(currentConfigRef.current);
+    }
 
     streamAbortRef.current?.abort();
     streamAbortRef.current = null;
@@ -976,9 +1389,70 @@ export function ExternalTtsWorkspace({
     }
     streamPlayQueueRef.current = [];
 
+    setIsStartingWinSpeech(false);
     setStreamInterimText('');
     setIsStreaming(false);
-  }, [stopStreamRecognitionOnly]);
+  }, [clearWinHFlushTimer, stopStreamRecognitionOnly]);
+
+  const startWinSpeechStreamLoop = useCallback(
+    async (abortController: AbortController) => {
+      let cursor = 0;
+      let consecutiveErrors = 0;
+      while (!abortController.signal.aborted && isStreamingRef.current) {
+        try {
+          const poll = await pollWindowsSpeechRecognition(
+            currentConfigRef.current,
+            cursor,
+            abortController.signal
+          );
+          if (abortController.signal.aborted || !isStreamingRef.current) {
+            break;
+          }
+          consecutiveErrors = 0;
+          cursor = poll.nextCursor;
+
+          const skipDueToPlayback =
+            streamPauseMicOnPlayRef.current && isPlayWorkerRunningRef.current;
+
+          if (!skipDueToPlayback) {
+            for (const ev of poll.events) {
+              const trimmed = ev.text.trim();
+              if (trimmed && isSpeakableText(trimmed)) {
+                enqueueStreamUtterance(trimmed);
+              }
+            }
+            setStreamInterimText(poll.interim.trim());
+          } else {
+            setStreamInterimText('');
+          }
+
+          if (!poll.active) {
+            if (poll.error) {
+              setStreamError(poll.error);
+            }
+            stopStreaming();
+            break;
+          }
+        } catch (err) {
+          if (abortController.signal.aborted || !isStreamingRef.current) {
+            break;
+          }
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= 5) {
+            setStreamError(
+              err instanceof Error
+                ? err.message
+                : 'Windows 標準音声認識との通信が切断されました。'
+            );
+            stopStreaming();
+            break;
+          }
+        }
+        await delayMs(200, abortController.signal);
+      }
+    },
+    [enqueueStreamUtterance, stopStreaming]
+  );
 
   const spawnStreamRecognition = useCallback(
     (Ctor: BrowserSpeechRecognitionCtor) => {
@@ -1089,7 +1563,7 @@ export function ExternalTtsWorkspace({
   }, []);
 
   const handleToggleStreaming = useCallback(async () => {
-    if (isStreaming || isStreamingRef.current) {
+    if (isStreaming || isStreamingRef.current || isStartingWinSpeech) {
       stopStreaming();
       return;
     }
@@ -1099,34 +1573,108 @@ export function ExternalTtsWorkspace({
       return;
     }
 
-    const Ctor = getSpeechRecognitionConstructor();
-    if (!Ctor) {
-      setStreamError(
-        'お使いのブラウザは低負荷リアルタイム音声認識（Web Speech API）に対応していません。Chrome / Edge をご利用ください。'
-      );
+    const method = voiceInputMethodRef.current;
+
+    if (method === 'web-speech') {
+      const Ctor = getSpeechRecognitionConstructor();
+      if (!Ctor) {
+        setStreamError(
+          'お使いのブラウザは Web Speech API に対応していません。音声入力方式を「Win + H」または「Windows 標準認識」に切り替えてください。'
+        );
+        return;
+      }
+
+      stopVoiceInput();
+      stopPlayback();
+      setStreamError(null);
+      setStreamInterimText('');
+
+      if (!hasNamedOutputDevices) {
+        await refreshAudioOutputDevices(true);
+      }
+
+      streamAbortRef.current = new AbortController();
+      isStreamingRef.current = true;
+      isMicPausedForPlaybackRef.current = false;
+      setIsStreaming(true);
+      spawnStreamRecognition(Ctor);
       return;
     }
 
+    if (method === 'win-h') {
+      stopVoiceInput();
+      stopPlayback();
+      setStreamError(null);
+      setStreamInterimText('');
+      winHStreamBufferRef.current = '';
+      setWinHStreamBuffer('');
+
+      if (!hasNamedOutputDevices) {
+        await refreshAudioOutputDevices(false);
+      }
+
+      streamAbortRef.current = new AbortController();
+      isStreamingRef.current = true;
+      isMicPausedForPlaybackRef.current = false;
+      setIsStreaming(true);
+
+      window.requestAnimationFrame(() => {
+        winHStreamInputRef.current?.focus();
+      });
+      return;
+    }
+
+    // method === 'win-speech' (Windows OS built-in System.Speech background recognition)
     stopVoiceInput();
     stopPlayback();
     setStreamError(null);
     setStreamInterimText('');
+    setIsStartingWinSpeech(true);
 
-    if (!hasNamedOutputDevices) {
-      await refreshAudioOutputDevices(true);
+    const pollAbort = new AbortController();
+    winSpeechStreamAbortRef.current = pollAbort;
+    try {
+      const started = await startWindowsSpeechRecognition(
+        currentConfigRef.current,
+        { lang: 'ja-JP', endSilenceMs: 700 },
+        pollAbort.signal
+      );
+      if (pollAbort.signal.aborted) {
+        void stopWindowsSpeechRecognition(currentConfigRef.current);
+        return;
+      }
+
+      if (!hasNamedOutputDevices) {
+        await refreshAudioOutputDevices(false);
+      }
+
+      winSpeechActiveSessionRef.current = 'stream';
+      setWinSpeechRecognizerName(started.recognizerName);
+      streamAbortRef.current = new AbortController();
+      isStreamingRef.current = true;
+      isMicPausedForPlaybackRef.current = false;
+      setIsStreaming(true);
+      void startWinSpeechStreamLoop(pollAbort);
+    } catch (err) {
+      if (!pollAbort.signal.aborted) {
+        setStreamError(
+          err instanceof Error
+            ? err.message
+            : 'Windows 標準音声認識（バックグラウンド）を開始できませんでした。'
+        );
+      }
+      winSpeechActiveSessionRef.current = 'none';
+    } finally {
+      setIsStartingWinSpeech(false);
     }
-
-    streamAbortRef.current = new AbortController();
-    isStreamingRef.current = true;
-    isMicPausedForPlaybackRef.current = false;
-    setIsStreaming(true);
-    spawnStreamRecognition(Ctor);
   }, [
     connectionState,
     hasNamedOutputDevices,
+    isStartingWinSpeech,
     isStreaming,
     refreshAudioOutputDevices,
     spawnStreamRecognition,
+    startWinSpeechStreamLoop,
     stopPlayback,
     stopStreaming,
     stopVoiceInput,
@@ -2408,20 +2956,34 @@ export function ExternalTtsWorkspace({
                 </button>
                 <button
                   type="button"
-                  onClick={handleToggleVoiceInput}
+                  onClick={() => void handleToggleVoiceInput()}
                   disabled={isGenerating || isTesting || isStreaming}
                   title={
-                    isVoiceInputSupported
-                      ? 'マイクからの音声入力をそのままテキストボックスへ反映します'
-                      : 'お使いのブラウザは音声入力に対応していません'
+                    voiceInputMethod === 'win-h'
+                      ? 'テキスト欄にフォーカスを合わせ、Windows 11 標準の音声入力（Win + H）で直接入力します'
+                      : voiceInputMethod === 'win-speech'
+                        ? 'Windows OS 標準音声認識（バックグラウンド対応）で発話をテキストボックスへ反映します'
+                        : isVoiceInputSupported
+                          ? 'ブラウザの Web Speech API で発話をそのままテキストボックスへ反映します'
+                          : 'お使いのブラウザは Web Speech API に対応していません'
                   }
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap disabled:opacity-40 ${
                     isVoiceInputActive
                       ? 'bg-[#DC2626] text-white border-[#DC2626] hover:bg-[#B91C1C]'
-                      : 'bg-white text-[#374151] border-[#D1D5DB] hover:bg-[#F9FAFB]'
+                      : voiceInputMethod === 'win-h' && isWinHTextBoxReady
+                        ? 'bg-[#0F8A5F] text-white border-[#0F8A5F] hover:bg-[#0B6E4C]'
+                        : 'bg-white text-[#374151] border-[#D1D5DB] hover:bg-[#F9FAFB]'
                   }`}
                 >
-                  {isVoiceInputActive ? (
+                  {isStartingWinSpeech && !isStreaming ? (
+                    <>
+                      <Loader2
+                        className="w-3.5 h-3.5 animate-spin text-[#0F8A5F]"
+                        aria-hidden="true"
+                      />
+                      <span>Windows音声認識を起動中...</span>
+                    </>
+                  ) : isVoiceInputActive ? (
                     <>
                       <span
                         className="w-2 h-2 rounded-full bg-white animate-pulse"
@@ -2430,13 +2992,29 @@ export function ExternalTtsWorkspace({
                       <MicOff className="w-3.5 h-3.5" aria-hidden="true" />
                       <span>音声入力を停止</span>
                     </>
+                  ) : voiceInputMethod === 'win-h' ? (
+                    <>
+                      <Keyboard
+                        className={`w-3.5 h-3.5 ${
+                          isWinHTextBoxReady ? 'text-white' : 'text-[#0F8A5F]'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <span>
+                        {isWinHTextBoxReady ? 'Win+H 待機中' : 'Win+H 音声入力'}
+                      </span>
+                    </>
                   ) : (
                     <>
                       <Mic
                         className="w-3.5 h-3.5 text-[#0F8A5F]"
                         aria-hidden="true"
                       />
-                      <span>音声入力</span>
+                      <span>
+                        {voiceInputMethod === 'win-speech'
+                          ? '音声入力 (Win標準)'
+                          : '音声入力 (Web)'}
+                      </span>
                     </>
                   )}
                 </button>
@@ -2451,6 +3029,32 @@ export function ExternalTtsWorkspace({
               </span>
             </div>
 
+            {voiceInputMethod === 'win-h' && isWinHTextBoxReady && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs bg-[#ECFDF5] border border-[#A7F3D0] rounded-lg text-[#065F46]">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Keyboard className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    Windows 11 音声入力の準備完了 —{' '}
+                    <kbd className="px-1.5 py-0.5 text-[11px] font-mono font-semibold bg-white border border-[#6EE7B7] rounded text-[#065F46]">
+                      Win
+                    </kbd>{' '}
+                    +{' '}
+                    <kbd className="px-1.5 py-0.5 text-[11px] font-mono font-semibold bg-white border border-[#6EE7B7] rounded text-[#065F46]">
+                      H
+                    </kbd>{' '}
+                    を押して話すと、そのまま下のテキストボックスに入力されます
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsWinHTextBoxReady(false)}
+                  className="text-[11px] font-medium text-[#047857] hover:underline whitespace-nowrap shrink-0"
+                >
+                  閉じる
+                </button>
+              </div>
+            )}
+
             {isVoiceInputActive && (
               <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs bg-[#FEF2F2] border border-[#FECACA] rounded-lg text-[#991B1B]">
                 <div className="flex items-center gap-2 min-w-0">
@@ -2459,7 +3063,9 @@ export function ExternalTtsWorkspace({
                     aria-hidden="true"
                   />
                   <span>
-                    音声入力中（日本語）— 話した内容がそのまま下のテキストボックスに反映されます
+                    {voiceInputMethod === 'win-speech'
+                      ? `Windows 標準音声認識（バックグラウンド対応${winSpeechRecognizerName ? `・${winSpeechRecognizerName}` : ''}）— 別アプリ操作中でも話した内容が下のテキストボックスに反映されます`
+                      : 'Web Speech API 音声入力中（日本語）— 話した内容がそのまま下のテキストボックスに反映されます'}
                   </span>
                 </div>
                 <label className="inline-flex items-center gap-1.5 text-[11px] text-[#7F1D1D] cursor-pointer select-none whitespace-nowrap shrink-0">
@@ -2490,6 +3096,7 @@ export function ExternalTtsWorkspace({
             )}
 
             <textarea
+              ref={mainTextareaRef}
               id="cevio-synthesis-text"
               value={textInput}
               onChange={(e) => {
@@ -2504,13 +3111,15 @@ export function ExternalTtsWorkspace({
               onDrop={handleDrop}
               rows={6}
               disabled={isGenerating}
-              placeholder="ここに CeVIO AI で読み上げたいテキストを入力してください（「音声入力」ボタンでのマイク入力、または .txt ファイルのドラッグ＆ドロップにも対応）。&#10;改行ごとに音声ファイルを作成し、「まとめて作成」で 1 本の結合音声と SRT 字幕を同時生成できます。"
+              placeholder="ここに CeVIO AI で読み上げたいテキストを入力してください（Win + H / Windows 標準認識 / Web Speech API の音声入力、または .txt ファイルのドラッグ＆ドロップにも対応）。&#10;改行ごとに音声ファイルを作成し、「まとめて作成」で 1 本の結合音声と SRT 字幕を同時生成できます。"
               className={`w-full px-4 py-3 text-[15px] leading-relaxed bg-[#F8F9FA] border rounded-lg text-[#111827] placeholder:text-[#9CA3AF] focus:bg-white focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6] disabled:text-[#6B7280] transition-colors resize-y ${
                 isDraggingFile
                   ? 'border-[#0F8A5F] bg-[#0F8A5F]/5'
                   : isVoiceInputActive
                     ? 'border-[#DC2626] bg-white'
-                    : 'border-[#E5E7EB]'
+                    : voiceInputMethod === 'win-h' && isWinHTextBoxReady
+                      ? 'border-[#0F8A5F] bg-white'
+                      : 'border-[#E5E7EB]'
               }`}
             />
 
@@ -2615,8 +3224,66 @@ export function ExternalTtsWorkspace({
             </div>
           </div>
 
-          {/* External Audio Output Device Selector (for Live Streaming) */}
-          <div className="pt-3 border-t border-[#F3F4F6] space-y-2">
+          {/* Voice Input Method & External Audio Output Device Selector */}
+          <div className="pt-3 border-t border-[#F3F4F6] space-y-3">
+            <div className="space-y-1.5">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                <span className="text-xs font-medium text-[#374151] whitespace-nowrap shrink-0">
+                  音声入力方式
+                </span>
+                <div
+                  role="group"
+                  aria-label="音声入力・配信の認識方式"
+                  className="inline-flex flex-wrap items-center p-0.5 bg-[#F3F4F6] rounded-lg border border-[#E5E7EB] gap-0.5"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setVoiceInputMethod('win-h')}
+                    disabled={isStreaming || isVoiceInputActive || isStartingWinSpeech}
+                    className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap disabled:opacity-50 ${
+                      voiceInputMethod === 'win-h'
+                        ? 'bg-[#0F8A5F] text-white'
+                        : 'text-[#6B7280] hover:text-[#111827]'
+                    }`}
+                  >
+                    Win + H (OS標準)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVoiceInputMethod('win-speech')}
+                    disabled={isStreaming || isVoiceInputActive || isStartingWinSpeech}
+                    className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap disabled:opacity-50 ${
+                      voiceInputMethod === 'win-speech'
+                        ? 'bg-[#0F8A5F] text-white'
+                        : 'text-[#6B7280] hover:text-[#111827]'
+                    }`}
+                  >
+                    Windows 標準認識 (背景対応)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVoiceInputMethod('web-speech')}
+                    disabled={isStreaming || isVoiceInputActive || isStartingWinSpeech}
+                    className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap disabled:opacity-50 ${
+                      voiceInputMethod === 'web-speech'
+                        ? 'bg-[#0F8A5F] text-white'
+                        : 'text-[#6B7280] hover:text-[#111827]'
+                    }`}
+                  >
+                    Web Speech API
+                  </button>
+                </div>
+              </div>
+              <p className="text-[11px] text-[#6B7280] leading-relaxed">
+                {voiceInputMethod === 'win-h' &&
+                  'Windows 11 標準の音声入力（Win + H）と連動します。日本語精度・自動句読点に優れ、CPU負荷はほぼ0%です（入力欄フォーカス中に受付）。'}
+                {voiceInputMethod === 'win-speech' &&
+                  'Windows OS 内蔵の音声認識（System.Speech）をバックグラウンドで実行します。ゲームや別アプリ操作中でもフォーカス不要・完全オフラインで認識します（※ブリッジ利用時は最新の cevio-bridge.ps1 が必要）。'}
+                {voiceInputMethod === 'web-speech' &&
+                  'Chrome / Edge のブラウザ標準 Web Speech API でリアルタイム文字起こしします。フォーカス不要で手軽に利用できます。'}
+              </p>
+            </div>
+
             <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
               <label
                 htmlFor="cevio-output-device"
@@ -2951,6 +3618,17 @@ export function ExternalTtsWorkspace({
                     <span className="text-[#9CA3AF]" aria-hidden="true">
                       ·
                     </span>
+                    <span className="text-[#374151] whitespace-nowrap">
+                      方式:{' '}
+                      {voiceInputMethod === 'win-h'
+                        ? 'Win + H (OS標準)'
+                        : voiceInputMethod === 'win-speech'
+                          ? 'Windows 標準認識 (背景対応)'
+                          : 'Web Speech API'}
+                    </span>
+                    <span className="text-[#9CA3AF]" aria-hidden="true">
+                      ·
+                    </span>
                     <span className="text-[#374151] truncate">
                       話者: {selectedSpeaker?.name ?? '未選択'}（{resolvedStyleLabel}）
                     </span>
@@ -2974,20 +3652,22 @@ export function ExternalTtsWorkspace({
                       />
                       <span>テキスト欄にも追記</span>
                     </label>
-                    <label
-                      className="inline-flex items-center gap-1.5 cursor-pointer select-none whitespace-nowrap"
-                      title="スピーカー出力がマイクに回り込む場合はオンにしてください（仮想オーディオケーブルやヘッドホン利用時はオフ推奨）"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={streamPauseMicOnPlay}
-                        onChange={(e) =>
-                          setStreamPauseMicOnPlay(e.target.checked)
-                        }
-                        className="accent-[#0F8A5F] rounded"
-                      />
-                      <span>再生中はマイク一時停止</span>
-                    </label>
+                    {voiceInputMethod !== 'win-h' && (
+                      <label
+                        className="inline-flex items-center gap-1.5 cursor-pointer select-none whitespace-nowrap"
+                        title="スピーカー出力がマイクに回り込む場合はオンにしてください（仮想オーディオケーブルやヘッドホン利用時はオフ推奨）"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={streamPauseMicOnPlay}
+                          onChange={(e) =>
+                            setStreamPauseMicOnPlay(e.target.checked)
+                          }
+                          className="accent-[#0F8A5F] rounded"
+                        />
+                        <span>再生中はマイク一時停止</span>
+                      </label>
+                    )}
                     {isStreaming &&
                       streamLogs.some((item) => item.status === 'queued') && (
                         <button
@@ -3013,16 +3693,97 @@ export function ExternalTtsWorkspace({
                   </div>
                 </div>
 
-                {isStreaming && (
+                {isStreaming && voiceInputMethod === 'win-h' && (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {isWinHInputFocused ? (
+                          <span className="inline-flex items-center gap-1.5 text-[#065F46] font-medium">
+                            <span
+                              className="w-2 h-2 rounded-full bg-[#16A34A]"
+                              aria-hidden="true"
+                            />
+                            <span>フォーカス中（Win + H 受付可）</span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-2 text-[#B45309] font-medium">
+                            <span
+                              className="w-2 h-2 rounded-full bg-[#D97706]"
+                              aria-hidden="true"
+                            />
+                            <span>フォーカス外れ（Win + H を受け付けるには下の欄をクリック）</span>
+                            <button
+                              type="button"
+                              onClick={() => winHStreamInputRef.current?.focus()}
+                              className="px-2 py-0.5 text-[11px] bg-white border border-[#F59E0B] text-[#B45309] rounded hover:bg-[#FFFBEB] transition-colors whitespace-nowrap"
+                            >
+                              フォーカスを戻す
+                            </button>
+                          </span>
+                        )}
+                      </div>
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-[#4B5563] whitespace-nowrap">
+                        <span>無入力確定:</span>
+                        <select
+                          value={winHPauseMs}
+                          onChange={(e) => setWinHPauseMs(Number(e.target.value))}
+                          className="h-6 px-1.5 text-[11px] bg-white border border-[#D1D5DB] rounded text-[#111827] focus:border-[#0F8A5F] focus:outline-none"
+                        >
+                          <option value={500}>0.5秒</option>
+                          <option value={800}>0.8秒 (推奨)</option>
+                          <option value={1200}>1.2秒</option>
+                          <option value={1500}>1.5秒</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div className="flex items-stretch gap-2">
+                      <textarea
+                        ref={winHStreamInputRef}
+                        value={winHStreamBuffer}
+                        onChange={handleWinHStreamChange}
+                        onCompositionStart={handleWinHCompositionStart}
+                        onCompositionEnd={handleWinHCompositionEnd}
+                        onKeyDown={handleWinHKeyDown}
+                        onFocus={() => setIsWinHInputFocused(true)}
+                        onBlur={() => setIsWinHInputFocused(false)}
+                        rows={2}
+                        placeholder="この欄にフォーカスした状態で [Win] + [H] を押して話してください。句読点（。！？）または無入力で自動合成 → 外部出力へ送出します（Enter で即時送信）。"
+                        className={`flex-1 px-3 py-2 text-sm bg-white border rounded-md text-[#111827] placeholder:text-[#9CA3AF] focus:outline-none resize-none transition-colors ${
+                          isWinHInputFocused
+                            ? 'border-[#0F8A5F] ring-1 ring-[#0F8A5F]/20'
+                            : 'border-[#F59E0B]'
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => flushWinHBuffer(true)}
+                        disabled={!winHStreamBuffer.trim()}
+                        title="入力中のテキストを今すぐ CeVIO AI へ送信"
+                        className="inline-flex items-center justify-center gap-1.5 px-3 text-xs font-medium text-white bg-[#0F8A5F] hover:bg-[#0B6E4C] disabled:bg-[#D1D5DB] disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>今すぐ送信</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {isStreaming && voiceInputMethod !== 'win-h' && (
                   <div className="px-3 py-2 bg-white border border-[#FECACA] rounded-md text-xs flex items-center gap-2 min-w-0">
                     <Mic
                       className="w-3.5 h-3.5 text-[#DC2626] shrink-0"
                       aria-hidden="true"
                     />
-                    <span className="text-[#6B7280] shrink-0">認識中:</span>
+                    <span className="text-[#6B7280] shrink-0">
+                      {voiceInputMethod === 'win-speech'
+                        ? 'バックグラウンド認識中:'
+                        : '認識中:'}
+                    </span>
                     <span className="text-[#111827] truncate">
                       {streamInterimText ||
-                        'マイクに向かって話すと自動で CeVIO AI 合成 → 外部出力へ送出します...'}
+                        (voiceInputMethod === 'win-speech'
+                          ? `別アプリ操作中でも自動で CeVIO AI 合成 → 外部出力へ送出します${winSpeechRecognizerName ? ` (${winSpeechRecognizerName})` : ''}...`
+                          : 'マイクに向かって話すと自動で CeVIO AI 合成 → 外部出力へ送出します...')}
                     </span>
                   </div>
                 )}
@@ -3134,16 +3895,20 @@ export function ExternalTtsWorkspace({
                 <button
                   type="button"
                   onClick={() => void handleToggleStreaming()}
-                  disabled={!canStartStream}
+                  disabled={!canStartStream || isStartingWinSpeech}
                   title={
                     canStartStream
-                      ? 'マイク音声を低負荷で文字起こしし、CeVIO AI で合成した音声を外部出力デバイスへ送出します'
+                      ? '選択中の音声入力方式で文字起こしし、CeVIO AI で合成した音声を外部出力デバイスへ送出します'
                       : 'CeVIO AI へ接続すると配信を開始できます'
                   }
                   className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-[#DC2626] bg-white border border-[#DC2626] hover:bg-[#FEF2F2] disabled:text-[#9CA3AF] disabled:border-[#D1D5DB] disabled:bg-[#F9FAFB] disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap min-w-[112px]"
                 >
-                  <Radio className="w-4 h-4" aria-hidden="true" />
-                  <span>配信</span>
+                  {isStartingWinSpeech ? (
+                    <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Radio className="w-4 h-4" aria-hidden="true" />
+                  )}
+                  <span>{isStartingWinSpeech ? '起動中...' : '配信'}</span>
                 </button>
               )}
 

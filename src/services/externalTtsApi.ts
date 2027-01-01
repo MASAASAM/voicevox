@@ -387,7 +387,13 @@ export async function fetchExternalTtsCapabilities(
 
 async function bridgeFetch(
   bridgeUrl: string,
-  endpointPath: '/health' | '/speakers' | '/synthesize',
+  endpointPath:
+    | '/health'
+    | '/speakers'
+    | '/synthesize'
+    | '/speech/start'
+    | '/speech/poll'
+    | '/speech/stop',
   options: {
     method: 'GET' | 'POST';
     payload?: unknown;
@@ -738,6 +744,167 @@ export async function synthesizeCevioBatchLocal(
   };
 }
 
+export interface WinSpeechEventItem {
+  seq: number;
+  text: string;
+  confidence?: number;
+}
+
+export interface WinSpeechStartResponse {
+  ok: boolean;
+  engine: string;
+  recognizerName: string;
+}
+
+export interface WinSpeechPollResponse {
+  active: boolean;
+  engine: string;
+  recognizerName: string;
+  interim: string;
+  error: string | null;
+  nextCursor: number;
+  events: WinSpeechEventItem[];
+}
+
+export async function startWindowsSpeechRecognition(
+  config: ExternalTtsConnectionConfig,
+  options?: { lang?: string; endSilenceMs?: number },
+  signal?: AbortSignal
+): Promise<WinSpeechStartResponse> {
+  const payload = {
+    lang: options?.lang ?? 'ja-JP',
+    endSilenceMs: options?.endSilenceMs ?? 700,
+  };
+
+  if (config.mode === 'local-win32') {
+    const res = await fetch('/api/cevio/local/speech/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    if (!res.ok) {
+      throw new Error(
+        await extractJsonError(res, 'Windows 標準音声認識の開始に失敗しました')
+      );
+    }
+    const data = (await res.json()) as Partial<WinSpeechStartResponse>;
+    return {
+      ok: Boolean(data.ok ?? true),
+      engine: typeof data.engine === 'string' ? data.engine : 'system-speech',
+      recognizerName:
+        typeof data.recognizerName === 'string' ? data.recognizerName : '',
+    };
+  }
+
+  const { response } = await bridgeFetch(config.bridgeUrl, '/speech/start', {
+    method: 'POST',
+    payload,
+    accept: 'application/json',
+    signal,
+  });
+  if (response.status === 404) {
+    throw new Error(
+      'お使いの cevio-bridge.ps1 が旧バージョンのため、Windows 標準音声認識（バックグラウンド）に対応していません。接続設定パネルから最新の cevio-bridge.ps1 を再ダウンロードして再起動してください。'
+    );
+  }
+  if (!response.ok) {
+    throw new Error(
+      await extractJsonError(response, 'Windows 標準音声認識の開始に失敗しました')
+    );
+  }
+  const data = (await response.json()) as Partial<WinSpeechStartResponse>;
+  return {
+    ok: Boolean(data.ok ?? true),
+    engine: typeof data.engine === 'string' ? data.engine : 'system-speech',
+    recognizerName:
+      typeof data.recognizerName === 'string' ? data.recognizerName : '',
+  };
+}
+
+export async function pollWindowsSpeechRecognition(
+  config: ExternalTtsConnectionConfig,
+  cursor: number,
+  signal?: AbortSignal
+): Promise<WinSpeechPollResponse> {
+  const payload = { cursor };
+
+  let res: Response;
+  if (config.mode === 'local-win32') {
+    res = await fetch('/api/cevio/local/speech/poll', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  } else {
+    const fetched = await bridgeFetch(config.bridgeUrl, '/speech/poll', {
+      method: 'POST',
+      payload,
+      accept: 'application/json',
+      signal,
+    });
+    res = fetched.response;
+  }
+
+  if (!res.ok) {
+    throw new Error(
+      await extractJsonError(res, 'Windows 標準音声認識の取得に失敗しました')
+    );
+  }
+  const data = (await res.json()) as Partial<WinSpeechPollResponse>;
+  const rawEvents = Array.isArray(data.events) ? data.events : [];
+  const events: WinSpeechEventItem[] = rawEvents
+    .filter(
+      (ev): ev is WinSpeechEventItem =>
+        Boolean(ev) &&
+        typeof ev === 'object' &&
+        typeof (ev as WinSpeechEventItem).seq === 'number' &&
+        typeof (ev as WinSpeechEventItem).text === 'string'
+    )
+    .map((ev) => ({
+      seq: ev.seq,
+      text: ev.text,
+      confidence: typeof ev.confidence === 'number' ? ev.confidence : undefined,
+    }));
+
+  return {
+    active: Boolean(data.active),
+    engine: typeof data.engine === 'string' ? data.engine : 'system-speech',
+    recognizerName:
+      typeof data.recognizerName === 'string' ? data.recognizerName : '',
+    interim: typeof data.interim === 'string' ? data.interim : '',
+    error: typeof data.error === 'string' && data.error ? data.error : null,
+    nextCursor:
+      typeof data.nextCursor === 'number' && Number.isFinite(data.nextCursor)
+        ? data.nextCursor
+        : cursor,
+    events,
+  };
+}
+
+export async function stopWindowsSpeechRecognition(
+  config: ExternalTtsConnectionConfig
+): Promise<void> {
+  try {
+    if (config.mode === 'local-win32') {
+      await fetch('/api/cevio/local/speech/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      return;
+    }
+    await bridgeFetch(config.bridgeUrl, '/speech/stop', {
+      method: 'POST',
+      payload: {},
+      accept: 'application/json',
+    });
+  } catch {
+    // Ignore teardown network errors
+  }
+}
+
 export function downloadCevioBridgeScript(allowedOrigin: string): void {
   const safeOrigin = allowedOrigin.replace(/['"`\\]/g, '');
 
@@ -879,6 +1046,232 @@ function Write-JsonResponse($Context, [int]$StatusCode, $Object) {
   $Context.Response.ContentLength64 = $bytes.Length
   $Context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
   $Context.Response.OutputStream.Close()
+}
+
+function Ensure-WinSpeechType {
+  if ("VvWinSpeechRunner" -as [type]) { return }
+  $csCode = @'
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Speech.Recognition;
+
+public class VvSpeechEventItem
+{
+    public int Seq;
+    public string Text;
+    public float Confidence;
+}
+
+public class VvSpeechPollSnapshot
+{
+    public bool Active;
+    public string Engine;
+    public string RecognizerName;
+    public string Interim;
+    public string Error;
+    public int NextCursor;
+    public VvSpeechEventItem[] Events;
+}
+
+public class VvWinSpeechRunner
+{
+    private static readonly object _lock = new object();
+    private static SpeechRecognitionEngine _engine = null;
+    private static bool _running = false;
+    private static string _recognizerName = "";
+    private static string _interim = "";
+    private static string _lastError = "";
+    private static int _seq = 0;
+    private static List<VvSpeechEventItem> _events = new List<VvSpeechEventItem>();
+
+    public static string Start(string lang, int endSilenceMs)
+    {
+        Stop();
+        lock (_lock)
+        {
+            _interim = "";
+            _lastError = "";
+            _seq = 0;
+            _events.Clear();
+
+            RecognizerInfo selected = null;
+            var installed = SpeechRecognitionEngine.InstalledRecognizers();
+            if (installed == null || installed.Count == 0)
+            {
+                throw new InvalidOperationException("Windows の音声認識エンジンが見つかりません。Windows 設定 → 時刻と言語 → 言語と地域 → 日本語 → 言語のオプション から「音声認識」をインストールしてください。");
+            }
+
+            string target = string.IsNullOrEmpty(lang) ? "ja-JP" : lang;
+            string prefix = target.Split('-')[0];
+
+            for (int i = 0; i < installed.Count; i++)
+            {
+                var info = installed[i];
+                if (info.Culture != null && string.Equals(info.Culture.Name, target, StringComparison.OrdinalIgnoreCase))
+                {
+                    selected = info;
+                    break;
+                }
+            }
+            if (selected == null)
+            {
+                for (int i = 0; i < installed.Count; i++)
+                {
+                    var info = installed[i];
+                    if (info.Culture != null && string.Equals(info.Culture.TwoLetterISOLanguageName, prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        selected = info;
+                        break;
+                    }
+                }
+            }
+            if (selected == null)
+            {
+                throw new InvalidOperationException("日本語 (" + target + ") の Windows 音声認識パックが見つかりません。Windows 設定 → 時刻と言語 → 言語と地域 → 日本語 → 言語のオプション から「音声認識」をインストールしてください。");
+            }
+
+            var rec = new SpeechRecognitionEngine(selected);
+            try
+            {
+                rec.InitialSilenceTimeout = TimeSpan.Zero;
+                rec.BabbleTimeout = TimeSpan.Zero;
+                int clampedSilence = Math.Max(250, Math.Min(3000, endSilenceMs));
+                rec.EndSilenceTimeout = TimeSpan.FromMilliseconds(clampedSilence);
+                rec.EndSilenceTimeoutAmbiguous = TimeSpan.FromMilliseconds(clampedSilence + 200);
+
+                var grammar = new DictationGrammar();
+                rec.LoadGrammar(grammar);
+
+                try
+                {
+                    rec.SetInputToDefaultAudioDevice();
+                }
+                catch (Exception micEx)
+                {
+                    throw new InvalidOperationException("Windows の既定のマイクデバイスを開けませんでした。マイクの接続と Windows プライバシー設定（マイクアクセス）を確認してください。(" + micEx.Message + ")");
+                }
+
+                rec.SpeechHypothesized += OnHypothesized;
+                rec.SpeechRecognized += OnRecognized;
+                rec.SpeechRecognitionRejected += OnRejected;
+                rec.RecognizeCompleted += OnCompleted;
+
+                _engine = rec;
+                _recognizerName = selected.Description;
+                _running = true;
+                rec.RecognizeAsync(RecognizeMode.Multiple);
+                return _recognizerName;
+            }
+            catch
+            {
+                try { rec.Dispose(); } catch { }
+                _engine = null;
+                _running = false;
+                throw;
+            }
+        }
+    }
+
+    private static void OnHypothesized(object sender, SpeechHypothesizedEventArgs e)
+    {
+        if (e == null || e.Result == null) return;
+        string text = e.Result.Text;
+        if (string.IsNullOrWhiteSpace(text)) return;
+        lock (_lock)
+        {
+            if (!_running) return;
+            _interim = text.Trim();
+        }
+    }
+
+    private static void OnRecognized(object sender, SpeechRecognizedEventArgs e)
+    {
+        lock (_lock)
+        {
+            if (!_running) return;
+            _interim = "";
+            if (e == null || e.Result == null) return;
+            string text = e.Result.Text;
+            if (string.IsNullOrWhiteSpace(text)) return;
+            if (e.Result.Confidence < 0.15f) return;
+            _seq++;
+            var item = new VvSpeechEventItem();
+            item.Seq = _seq;
+            item.Text = text.Trim();
+            item.Confidence = e.Result.Confidence;
+            _events.Add(item);
+            if (_events.Count > 200)
+            {
+                _events.RemoveRange(0, _events.Count - 200);
+            }
+        }
+    }
+
+    private static void OnRejected(object sender, SpeechRecognitionRejectedEventArgs e)
+    {
+        lock (_lock)
+        {
+            _interim = "";
+        }
+    }
+
+    private static void OnCompleted(object sender, RecognizeCompletedEventArgs e)
+    {
+        lock (_lock)
+        {
+            if (!_running) return;
+            if (e != null && e.Error != null)
+            {
+                _lastError = e.Error.Message;
+                _running = false;
+            }
+        }
+    }
+
+    public static VvSpeechPollSnapshot Poll(int cursor)
+    {
+        lock (_lock)
+        {
+            var list = new List<VvSpeechEventItem>();
+            for (int i = 0; i < _events.Count; i++)
+            {
+                if (_events[i].Seq > cursor)
+                {
+                    list.Add(_events[i]);
+                }
+            }
+            var snap = new VvSpeechPollSnapshot();
+            snap.Active = _running;
+            snap.Engine = "system-speech";
+            snap.RecognizerName = _recognizerName;
+            snap.Interim = _interim;
+            snap.Error = _lastError;
+            snap.NextCursor = _seq;
+            snap.Events = list.ToArray();
+            return snap;
+        }
+    }
+
+    public static void Stop()
+    {
+        SpeechRecognitionEngine toDispose = null;
+        lock (_lock)
+        {
+            _running = false;
+            _interim = "";
+            toDispose = _engine;
+            _engine = null;
+        }
+        if (toDispose != null)
+        {
+            try { toDispose.RecognizeAsyncCancel(); } catch { }
+            try { toDispose.Dispose(); } catch { }
+        }
+    }
+}
+'@
+  Add-Type -TypeDefinition $csCode -ReferencedAssemblies "System.Speech"
 }
 
 $listener = New-Object System.Net.HttpListener
@@ -1057,12 +1450,79 @@ try {
         continue
       }
 
+      if ($req.HttpMethod -eq "POST" -and $path -eq "/speech/start") {
+        $reader = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
+        $rawBody = $reader.ReadToEnd()
+        $reader.Close()
+        $cfg = if ([string]::IsNullOrWhiteSpace($rawBody)) { @{} } else { $rawBody | ConvertFrom-Json }
+        $lang = if ($cfg.lang) { [string]$cfg.lang } else { "ja-JP" }
+        $endSilenceMs = if ($null -ne $cfg.endSilenceMs) { [int]$cfg.endSilenceMs } else { 700 }
+        Ensure-WinSpeechType
+        $recName = [VvWinSpeechRunner]::Start($lang, $endSilenceMs)
+        Write-JsonResponse $ctx 200 @{
+          ok = $true
+          engine = "system-speech"
+          recognizerName = $recName
+        }
+        continue
+      }
+
+      if ($req.HttpMethod -eq "POST" -and $path -eq "/speech/poll") {
+        $reader = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
+        $rawBody = $reader.ReadToEnd()
+        $reader.Close()
+        $cfg = if ([string]::IsNullOrWhiteSpace($rawBody)) { @{} } else { $rawBody | ConvertFrom-Json }
+        $cursor = if ($null -ne $cfg.cursor) { [int]$cfg.cursor } else { 0 }
+        if ("VvWinSpeechRunner" -as [type]) {
+          $snap = [VvWinSpeechRunner]::Poll($cursor)
+          $evList = New-Object System.Collections.Generic.List[object]
+          foreach ($ev in $snap.Events) {
+            $evList.Add(@{
+              seq = $ev.Seq
+              text = $ev.Text
+              confidence = [Math]::Round([double]$ev.Confidence, 3)
+            })
+          }
+          Write-JsonResponse $ctx 200 @{
+            active = $snap.Active
+            engine = $snap.Engine
+            recognizerName = $snap.RecognizerName
+            interim = $snap.Interim
+            error = if ([string]::IsNullOrWhiteSpace($snap.Error)) { $null } else { $snap.Error }
+            nextCursor = $snap.NextCursor
+            events = [object[]]$evList.ToArray()
+          }
+        } else {
+          Write-JsonResponse $ctx 200 @{
+            active = $false
+            engine = "system-speech"
+            recognizerName = ""
+            interim = ""
+            error = $null
+            nextCursor = $cursor
+            events = @()
+          }
+        }
+        continue
+      }
+
+      if ($req.HttpMethod -eq "POST" -and $path -eq "/speech/stop") {
+        if ("VvWinSpeechRunner" -as [type]) {
+          [VvWinSpeechRunner]::Stop()
+        }
+        Write-JsonResponse $ctx 200 @{ ok = $true }
+        continue
+      }
+
       Write-JsonResponse $ctx 404 @{ error = "Not Found" }
     } catch {
       Write-JsonResponse $ctx 500 @{ error = $_.Exception.Message }
     }
   }
 } finally {
+  if ("VvWinSpeechRunner" -as [type]) {
+    try { [VvWinSpeechRunner]::Stop() } catch {}
+  }
   $listener.Stop()
 }
 `;
