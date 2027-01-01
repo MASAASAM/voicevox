@@ -9,15 +9,15 @@
     "styleValue": 100
   },
   "defaultParams": {
-    "speed": 50,
-    "tone": 50,
-    "toneScale": 50,
-    "alpha": 50,
+    "speed": 53,
+    "tone": 55,
+    "toneScale": 56,
+    "alpha": 45,
     "volume": 50,
     "styleValue": 100
   },
   "priorityCasts": [
-    { "cast": "小春六花", "style": "嬉しい" },
+    { "cast": "小春六花", "style": "普通" },
     { "cast": "さとうささら", "style": "普通" },
     { "cast": "夏色花梨", "style": "普通" },
     { "cast": "花隈千冬", "style": "普通" },
@@ -28,8 +28,8 @@
     { "cast": "タカハシ", "style": "普通" }
   ],
   "priorityStyles": [
-    "嬉しい",
     "標準",
+    "嬉しい",
     "怒り",
     "落ち着き",
     "哀しみ"
