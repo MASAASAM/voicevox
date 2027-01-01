@@ -16,6 +16,7 @@ import {
   Loader2,
   Mic,
   MicOff,
+  Play,
   Radio,
   RefreshCw,
   Send,
@@ -305,6 +306,8 @@ export interface UseTtsVoiceAndStreamResult {
   clearStreamQueue: () => void;
   saveStreamLogWav: (item: StreamUtteranceItem) => void;
   saveMergedStreamWav: () => Promise<void>;
+  playingStreamLogId: string | null;
+  togglePlayStreamLogWav: (item: StreamUtteranceItem) => void;
 
   // Win + H stream capture
   winHStreamBuffer: string;
@@ -440,6 +443,11 @@ export function useTtsVoiceAndStream({
   const streamRestartTimerRef = useRef<number | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
   const streamAudioRef = useRef<HTMLAudioElement | null>(null);
+  const [playingStreamLogId, setPlayingStreamLogId] = useState<string | null>(
+    null
+  );
+  const streamLogPreviewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const streamLogPreviewUrlRef = useRef<string | null>(null);
   const streamSynthQueueRef = useRef<Array<{ id: string; text: string }>>([]);
   const streamPlayQueueRef = useRef<
     Array<{ id: string; text: string; audioUrl: string }>
@@ -763,6 +771,53 @@ export function useTtsVoiceAndStream({
     triggerBrowserDownload(url, filename);
     window.setTimeout(() => URL.revokeObjectURL(url), 1500);
   }, []);
+
+  const stopStreamLogPreview = useCallback(() => {
+    if (streamLogPreviewAudioRef.current) {
+      streamLogPreviewAudioRef.current.onended = null;
+      streamLogPreviewAudioRef.current.onerror = null;
+      streamLogPreviewAudioRef.current.pause();
+      streamLogPreviewAudioRef.current.currentTime = 0;
+      streamLogPreviewAudioRef.current = null;
+    }
+    if (streamLogPreviewUrlRef.current) {
+      URL.revokeObjectURL(streamLogPreviewUrlRef.current);
+      streamLogPreviewUrlRef.current = null;
+    }
+    setPlayingStreamLogId(null);
+  }, []);
+
+  const togglePlayStreamLogWav = useCallback(
+    (item: StreamUtteranceItem) => {
+      if (!item.wavBlob) return;
+      if (playingStreamLogId === item.id) {
+        stopStreamLogPreview();
+        return;
+      }
+      stopStreamLogPreview();
+      const url = URL.createObjectURL(item.wavBlob);
+      const audio = new Audio(url);
+      streamLogPreviewUrlRef.current = url;
+      streamLogPreviewAudioRef.current = audio;
+      setPlayingStreamLogId(item.id);
+      audio.onended = () => {
+        if (streamLogPreviewAudioRef.current === audio) {
+          stopStreamLogPreview();
+        }
+      };
+      audio.onerror = () => {
+        if (streamLogPreviewAudioRef.current === audio) {
+          stopStreamLogPreview();
+        }
+      };
+      void audio.play().catch(() => {
+        if (streamLogPreviewAudioRef.current === audio) {
+          stopStreamLogPreview();
+        }
+      });
+    },
+    [playingStreamLogId, stopStreamLogPreview]
+  );
 
   const saveStreamLogWav = useCallback(
     (item: StreamUtteranceItem) => {
@@ -1191,8 +1246,9 @@ export function useTtsVoiceAndStream({
     return () => {
       stopVoiceInput();
       stopStreaming();
+      stopStreamLogPreview();
     };
-  }, [stopStreaming, stopVoiceInput]);
+  }, [stopStreamLogPreview, stopStreaming, stopVoiceInput]);
 
   const spawnWebSpeechVoiceInput = useCallback(
     (Ctor: BrowserSpeechRecognitionCtor) => {
@@ -1779,9 +1835,10 @@ export function useTtsVoiceAndStream({
   }, []);
 
   const clearStreamLogs = useCallback(() => {
+    stopStreamLogPreview();
     setStreamLogs([]);
     setStreamError(null);
-  }, []);
+  }, [stopStreamLogPreview]);
 
   const flushWinHBufferNow = useCallback(() => {
     flushWinHBuffer(true);
@@ -1843,6 +1900,8 @@ export function useTtsVoiceAndStream({
     clearStreamQueue,
     saveStreamLogWav,
     saveMergedStreamWav,
+    playingStreamLogId,
+    togglePlayStreamLogWav,
 
     winHStreamBuffer,
     winHStreamInputRef,
@@ -2439,15 +2498,49 @@ export function LiveStreamStatusPanel({
                     </span>
                   )}
                   {item.wavBlob && (
-                    <button
-                      type="button"
-                      onClick={() => voice.saveStreamLogWav(item)}
-                      title="この発話の WAV ファイルを保存"
-                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] text-[#374151] bg-white border border-[#D1D5DB] rounded hover:bg-[#F9FAFB] transition-colors"
-                    >
-                      <Download className="w-3 h-3" aria-hidden="true" />
-                      <span>WAV</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => voice.togglePlayStreamLogWav(item)}
+                        title={
+                          voice.playingStreamLogId === item.id
+                            ? '再生を停止'
+                            : 'この発話の音声を再生'
+                        }
+                        className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] border rounded transition-colors ${
+                          voice.playingStreamLogId === item.id
+                            ? 'text-white bg-[#0F8A5F] border-[#0F8A5F] hover:bg-[#0B6E4B]'
+                            : 'text-[#374151] bg-white border-[#D1D5DB] hover:bg-[#F9FAFB]'
+                        }`}
+                      >
+                        {voice.playingStreamLogId === item.id ? (
+                          <>
+                            <Square
+                              className="w-2.5 h-2.5 fill-current"
+                              aria-hidden="true"
+                            />
+                            <span>停止</span>
+                          </>
+                        ) : (
+                          <>
+                            <Play
+                              className="w-2.5 h-2.5 fill-current"
+                              aria-hidden="true"
+                            />
+                            <span>再生</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => voice.saveStreamLogWav(item)}
+                        title="この発話の WAV ファイルを保存"
+                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] text-[#374151] bg-white border border-[#D1D5DB] rounded hover:bg-[#F9FAFB] transition-colors"
+                      >
+                        <Download className="w-3 h-3" aria-hidden="true" />
+                        <span>WAV</span>
+                      </button>
+                    </>
                   )}
                   {item.status === 'queued' && (
                     <span className="text-[#6B7280]">待機中</span>
