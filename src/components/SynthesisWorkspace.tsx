@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } from 'react';
+import { useCallback, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } from 'react';
 import {
   Play,
   Square,
@@ -41,9 +41,19 @@ import {
   VOICEVOX_NATIVE_DEFAULTS,
   areVoicevoxParamsEqual,
   buildAudioFilename,
+  createAudioQuery,
   downloadLocalBridgeScript,
+  synthesizeAudio,
 } from '../services/voicevoxApi';
 import { ProgressPanel } from './ProgressPanel';
+import {
+  LiveStreamActionButton,
+  LiveStreamStatusPanel,
+  VoiceAndStreamSettingsPanel,
+  VoiceInputStatusBanners,
+  VoiceInputTriggerButton,
+  useTtsVoiceAndStream,
+} from './TtsVoiceInput';
 
 interface SynthesisWorkspaceProps {
   connectionState: ConnectionState;
@@ -158,6 +168,7 @@ export function SynthesisWorkspace({
   const [fileLoadError, setFileLoadError] = useState<string | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mainTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const readTextFile = async (file: File) => {
     setFileLoadError(null);
@@ -282,10 +293,85 @@ export function SynthesisWorkspace({
     );
   }, [nonEmptyLines, activeResolvedSlots, filenameSeparator, audioFormat]);
 
+  const primaryStreamSlot = activeResolvedSlots[0] ?? null;
+
+  const synthesizeStreamSpeech = useCallback(
+    async (text: string, signal?: AbortSignal): Promise<Blob> => {
+      if (!primaryStreamSlot) {
+        throw new Error('話者1が選択されていません。');
+      }
+      const query = await createAudioQuery(
+        baseUrl,
+        resolvedEndpoints.audioQueryPath,
+        text,
+        primaryStreamSlot.style.id,
+        signal
+      );
+      const tunedQuery = {
+        ...query,
+        speedScale: voiceParams.speedScale,
+        pitchScale: voiceParams.pitchScale,
+        intonationScale: voiceParams.intonationScale,
+        volumeScale: voiceParams.volumeScale,
+        prePhonemeLength: voiceParams.prePhonemeLength,
+        postPhonemeLength: voiceParams.postPhonemeLength,
+      };
+      const result = await synthesizeAudio(
+        baseUrl,
+        resolvedEndpoints.synthesisPath,
+        tunedQuery,
+        primaryStreamSlot.style.id,
+        signal
+      );
+      return result.blob;
+    },
+    [
+      baseUrl,
+      primaryStreamSlot,
+      resolvedEndpoints.audioQueryPath,
+      resolvedEndpoints.synthesisPath,
+      voiceParams.intonationScale,
+      voiceParams.pitchScale,
+      voiceParams.postPhonemeLength,
+      voiceParams.prePhonemeLength,
+      voiceParams.speedScale,
+      voiceParams.volumeScale,
+    ]
+  );
+
+  const handleVoiceTextApplied = useCallback(() => {
+    setLoadedFileName(null);
+    setFileLoadError(null);
+  }, []);
+
+  const canStartStream =
+    connectionState === 'connected' &&
+    !isGenerating &&
+    !isTesting &&
+    Boolean(primaryStreamSlot);
+
+  const voice = useTtsVoiceAndStream({
+    engineLabel: 'VOICEVOX',
+    textInput,
+    onTextChange,
+    onVoiceTextApplied: handleVoiceTextApplied,
+    textareaRef: mainTextareaRef,
+    disabled: isGenerating || isTesting,
+    canStartStream,
+    speakerLabel: primaryStreamSlot
+      ? `話者1: ${primaryStreamSlot.speaker.name}（${primaryStreamSlot.style.name}）`
+      : '未選択',
+    speakerFilenameLabel: primaryStreamSlot?.speaker.name ?? 'VOICEVOX',
+    filenameSeparator,
+    synthesizeSpeech: synthesizeStreamSpeech,
+    onBeforeStartStream: onStopTest,
+  });
+
   const canSynthesize =
     connectionState === 'connected' &&
     !isGenerating &&
     !isTesting &&
+    !voice.isStreaming &&
     nonEmptyLines.length > 0 &&
     activeResolvedSlots.length > 0;
 
@@ -293,6 +379,7 @@ export function SynthesisWorkspace({
     connectionState === 'connected' &&
     !isGenerating &&
     !isTesting &&
+    !voice.isStreaming &&
     nonEmptyLines.length > 0 &&
     activeResolvedSlots.length > 0;
 
@@ -789,12 +876,16 @@ export function SynthesisWorkspace({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={isGenerating}
+                disabled={isGenerating || voice.isStreaming}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#374151] bg-white border border-[#D1D5DB] rounded-md hover:bg-[#F9FAFB] disabled:opacity-40 transition-colors whitespace-nowrap"
               >
                 <FileUp className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>テキスト読込</span>
               </button>
+              <VoiceInputTriggerButton
+                voice={voice}
+                disabled={isGenerating || isTesting}
+              />
               <span aria-hidden="true" className="text-[#D1D5DB]">·</span>
               <span>有効行数: {nonEmptyLines.length}行</span>
               {textInput.length > 0 && (
@@ -802,10 +893,11 @@ export function SynthesisWorkspace({
                   type="button"
                   onClick={() => {
                     onTextChange('');
+                    voice.syncManualText('');
                     setLoadedFileName(null);
                     setFileLoadError(null);
                   }}
-                  disabled={isGenerating}
+                  disabled={isGenerating || voice.isStreaming}
                   className="text-[#4B5563] hover:text-[#111827] disabled:opacity-40 transition-colors whitespace-nowrap"
                 >
                   クリア
@@ -814,6 +906,8 @@ export function SynthesisWorkspace({
             </div>
           </div>
 
+          <VoiceInputStatusBanners voice={voice} />
+
           {fileLoadError && (
             <p role="alert" className="text-xs text-[#DC2626]">
               {fileLoadError}
@@ -821,10 +915,14 @@ export function SynthesisWorkspace({
           )}
 
           <textarea
+            ref={mainTextareaRef}
             id="synthesis-textarea"
             rows={7}
             value={textInput}
-            onChange={(e) => onTextChange(e.target.value)}
+            onChange={(e) => {
+              onTextChange(e.target.value);
+              voice.syncManualText(e.target.value);
+            }}
             onDragOver={handleDragOver}
             onDragLeave={handleDragLeave}
             onDrop={handleDrop}
@@ -835,7 +933,11 @@ export function SynthesisWorkspace({
             className={`w-full p-4 text-[15px] leading-relaxed text-[#111827] border rounded-lg placeholder:text-[#9CA3AF] focus:bg-white focus:border-[#0F8A5F] focus:outline-none resize-y disabled:opacity-60 transition-colors ${
               isDraggingFile
                 ? 'bg-[#0F8A5F]/5 border-[#0F8A5F]'
-                : 'bg-[#F8F9FA] border-[#D1D5DB]'
+                : voice.isVoiceInputActive
+                  ? 'bg-[#FEF2F2]/40 border-[#DC2626]'
+                  : voice.voiceInputMethod === 'win-h' && voice.isWinHReady
+                    ? 'bg-[#ECFDF5]/40 border-[#0F8A5F]'
+                    : 'bg-[#F8F9FA] border-[#D1D5DB]'
             }`}
           />
 
@@ -990,6 +1092,12 @@ export function SynthesisWorkspace({
               </div>
             </div>
           </div>
+
+          <VoiceAndStreamSettingsPanel
+            voice={voice}
+            idPrefix="voicevox"
+            disabled={isGenerating || isTesting}
+          />
 
           {/* Start / End Silence Duration (prePhonemeLength / postPhonemeLength) */}
           <div className="pt-3 border-t border-[#F3F4F6] space-y-3">
@@ -1440,6 +1548,8 @@ export function SynthesisWorkspace({
             />
           )}
 
+          <LiveStreamStatusPanel voice={voice} />
+
           {/* Primary Action Bar */}
           <div className="pt-4 border-t border-[#E5E7EB] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="text-xs text-[#6B7280] space-y-0.5">
@@ -1461,6 +1571,8 @@ export function SynthesisWorkspace({
                   中止
                 </button>
               )}
+
+              <LiveStreamActionButton voice={voice} />
 
               {isTesting ? (
                 <button

@@ -60,6 +60,14 @@ import {
   type VoiSonaVoiceParams,
 } from '../services/voisonaApi';
 import { ProgressPanel } from './ProgressPanel';
+import {
+  LiveStreamActionButton,
+  LiveStreamStatusPanel,
+  VoiceAndStreamSettingsPanel,
+  VoiceInputStatusBanners,
+  VoiceInputTriggerButton,
+  useTtsVoiceAndStream,
+} from './TtsVoiceInput';
 
 interface VoiSonaWorkspaceProps {
   onSendToVideo?: (payload: { audioFile: File | null; srtFile: File }) => void;
@@ -151,6 +159,7 @@ export function VoiSonaWorkspace({ onSendToVideo }: VoiSonaWorkspaceProps) {
   const connectAbortRef = useRef<AbortController | null>(null);
   const synthesisAbortRef = useRef<AbortController | null>(null);
   const testAbortRef = useRef<AbortController | null>(null);
+  const mainTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const createdUrlsRef = useRef<Set<string>>(new Set());
   const selectedVoiceIdRef = useRef<string>('');
@@ -429,6 +438,34 @@ export function VoiSonaWorkspace({ onSendToVideo }: VoiSonaWorkspaceProps) {
     },
     [currentConfig, selectedStyleObj, selectedVoice, voiceParams]
   );
+
+  const handleVoiceTextApplied = useCallback(() => {
+    setLoadedFileName(null);
+    setFileLoadError(null);
+  }, []);
+
+  const canStartStream =
+    connectionState === 'connected' &&
+    Boolean(selectedVoice) &&
+    !isGenerating &&
+    !isTesting;
+
+  const voice = useTtsVoiceAndStream({
+    engineLabel: 'VoiSona Talk',
+    textInput,
+    onTextChange: setTextInput,
+    onVoiceTextApplied: handleVoiceTextApplied,
+    textareaRef: mainTextareaRef,
+    disabled: isGenerating || isTesting,
+    canStartStream,
+    speakerLabel: selectedVoice
+      ? `${selectedVoice.displayName}（${resolvedStyleLabel}）`
+      : '未選択',
+    speakerFilenameLabel: selectedVoice?.displayName ?? 'VoiSona',
+    filenameSeparator,
+    synthesizeSpeech: synthesizeLineToWav,
+    onBeforeStartStream: stopPlayback,
+  });
 
   const handleTestPlay = async () => {
     if (!selectedVoice || nonEmptyLines.length === 0) return;
@@ -816,7 +853,8 @@ export function VoiSonaWorkspace({ onSendToVideo }: VoiSonaWorkspaceProps) {
     isConnected &&
     Boolean(selectedVoice) &&
     nonEmptyLines.length > 0 &&
-    !isGenerating;
+    !isGenerating &&
+    !voice.isStreaming;
 
   const isMergedGenerating = isGenerating && generationMode === 'merged';
   const generationPercent = generationProgress
@@ -1194,12 +1232,16 @@ export function VoiSonaWorkspace({ onSendToVideo }: VoiSonaWorkspaceProps) {
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  disabled={isGenerating}
+                  disabled={isGenerating || voice.isStreaming}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-[#374151] bg-white border border-[#D1D5DB] rounded-md hover:bg-[#F9FAFB] disabled:opacity-45 transition-colors"
                 >
                   <FileUp className="w-3.5 h-3.5 text-[#6B7280]" aria-hidden="true" />
                   <span>テキストファイル読込</span>
                 </button>
+                <VoiceInputTriggerButton
+                  voice={voice}
+                  disabled={isGenerating || isTesting}
+                />
               </div>
               <span className="text-xs text-[#6B7280] font-mono tabular-nums">
                 {nonEmptyLines.length} 行
@@ -1207,12 +1249,16 @@ export function VoiSonaWorkspace({ onSendToVideo }: VoiSonaWorkspaceProps) {
               </span>
             </div>
 
+            <VoiceInputStatusBanners voice={voice} />
+
             <textarea
+              ref={mainTextareaRef}
               id="voisona-synthesis-text"
               rows={7}
               value={textInput}
               onChange={(e) => {
                 setTextInput(e.target.value);
+                voice.syncManualText(e.target.value);
                 if (loadedFileName) setLoadedFileName(null);
               }}
               onDragOver={handleDragOver}
@@ -1220,10 +1266,14 @@ export function VoiSonaWorkspace({ onSendToVideo }: VoiSonaWorkspaceProps) {
               onDrop={handleDrop}
               disabled={isGenerating}
               placeholder="ここに VoiSona Talk で読み上げたいテキストを入力してください（または .txt ファイルをドラッグ＆ドロップ）。&#10;改行ごとに音声ファイルを作成し、「まとめて作成」で 1 本の結合音声と SRT 字幕を同時生成できます。"
-              className={`w-full px-4 py-3 text-sm text-[#111827] leading-relaxed bg-[#F9FAFB] border rounded-xl resize-y focus:bg-white focus:border-[#0F8A5F] focus:outline-none transition-colors placeholder:text-[#9CA3AF] disabled:opacity-60 ${
+              className={`w-full px-4 py-3 text-sm text-[#111827] leading-relaxed border rounded-xl resize-y focus:bg-white focus:border-[#0F8A5F] focus:outline-none transition-colors placeholder:text-[#9CA3AF] disabled:opacity-60 ${
                 isDraggingFile
                   ? 'border-[#0F8A5F] bg-[#0F8A5F]/5 ring-2 ring-[#0F8A5F]/20'
-                  : 'border-[#D1D5DB]'
+                  : voice.isVoiceInputActive
+                    ? 'border-[#DC2626] bg-[#FEF2F2]/40'
+                    : voice.voiceInputMethod === 'win-h' && voice.isWinHReady
+                      ? 'border-[#0F8A5F] bg-[#ECFDF5]/40'
+                      : 'border-[#D1D5DB] bg-[#F9FAFB]'
               }`}
             />
 
@@ -1291,6 +1341,12 @@ export function VoiSonaWorkspace({ onSendToVideo }: VoiSonaWorkspaceProps) {
                 保存名例: {sampleFilename}
               </span>
             </div>
+
+            <VoiceAndStreamSettingsPanel
+              voice={voice}
+              idPrefix="voisona"
+              disabled={isGenerating || isTesting}
+            />
           </div>
 
           {/* Voice Parameters Accordion */}
@@ -1466,6 +1522,8 @@ export function VoiSonaWorkspace({ onSendToVideo }: VoiSonaWorkspaceProps) {
             />
           )}
 
+          <LiveStreamStatusPanel voice={voice} />
+
           {/* Action Bar */}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <span className="text-xs text-[#6B7280]">
@@ -1474,6 +1532,8 @@ export function VoiSonaWorkspace({ onSendToVideo }: VoiSonaWorkspaceProps) {
             </span>
 
             <div className="flex flex-wrap items-center gap-2">
+              <LiveStreamActionButton voice={voice} compact />
+
               {isTesting ? (
                 <button
                   type="button"

@@ -185,12 +185,17 @@ interface StreamUtteranceItem {
   status: StreamUtteranceStatus;
   errorMessage?: string;
   createdAt: string;
+  wavBlob?: Blob;
+  wavFilename?: string;
+  savedWav?: boolean;
 }
 
 type VoiceInputMethod = 'win-h' | 'win-speech' | 'web-speech';
 
 const CEVIO_OUTPUT_DEVICE_STORAGE_KEY = 'vv-studio-cevio-output-device-id';
 const CEVIO_VOICE_METHOD_STORAGE_KEY = 'vv-studio-cevio-voice-method';
+const CEVIO_STREAM_AUTOSAVE_WAV_STORAGE_KEY =
+  'vv-studio-cevio-stream-autosave-wav';
 const WIN_H_SENTENCE_END_REGEX = /[。！？!?\n]/;
 
 function parseStoredVoiceInputMethod(): VoiceInputMethod {
@@ -420,6 +425,19 @@ export function ExternalTtsWorkspace({
     useState<boolean>(false);
   const [streamAppendToTextBox, setStreamAppendToTextBox] =
     useState<boolean>(false);
+  const [streamAutoSaveWav, setStreamAutoSaveWav] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return (
+        window.localStorage.getItem(CEVIO_STREAM_AUTOSAVE_WAV_STORAGE_KEY) ===
+        'true'
+      );
+    } catch {
+      return false;
+    }
+  });
+  const [isExportingMergedStreamWav, setIsExportingMergedStreamWav] =
+    useState<boolean>(false);
 
   const isStreamingRef = useRef<boolean>(false);
   const isMicPausedForPlaybackRef = useRef<boolean>(false);
@@ -442,6 +460,8 @@ export function ExternalTtsWorkspace({
   const selectedOutputDeviceIdRef = useRef<string>('default');
   const streamPauseMicOnPlayRef = useRef<boolean>(false);
   const streamAppendToTextBoxRef = useRef<boolean>(false);
+  const streamAutoSaveWavRef = useRef<boolean>(streamAutoSaveWav);
+  const filenameSeparatorRef = useRef<FilenameSeparator>(filenameSeparator);
 
   // CeVIO AI voice parameters
   const [showParams, setShowParams] = useState<boolean>(false);
@@ -527,6 +547,22 @@ export function ExternalTtsWorkspace({
   useEffect(() => {
     streamAppendToTextBoxRef.current = streamAppendToTextBox;
   }, [streamAppendToTextBox]);
+
+  useEffect(() => {
+    streamAutoSaveWavRef.current = streamAutoSaveWav;
+    try {
+      window.localStorage.setItem(
+        CEVIO_STREAM_AUTOSAVE_WAV_STORAGE_KEY,
+        streamAutoSaveWav ? 'true' : 'false'
+      );
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+  }, [streamAutoSaveWav]);
+
+  useEffect(() => {
+    filenameSeparatorRef.current = filenameSeparator;
+  }, [filenameSeparator]);
 
   useEffect(() => {
     latestTextInputRef.current = textInput;
@@ -1147,6 +1183,65 @@ export function ExternalTtsWorkspace({
     }
   }, [stopStreamRecognitionOnly, updateStreamLogItem]);
 
+  const downloadStreamWavBlob = useCallback((blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    triggerBrowserDownload(url, filename);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }, []);
+
+  const handleSaveStreamLogWav = useCallback(
+    (item: StreamUtteranceItem) => {
+      if (!item.wavBlob) return;
+      const speakerLabel = selectedSpeakerIdRef.current || 'CeVIO';
+      const filename =
+        item.wavFilename ||
+        buildAudioFilename(
+          item.text,
+          speakerLabel,
+          new Date(),
+          filenameSeparatorRef.current,
+          'wav'
+        );
+      downloadStreamWavBlob(item.wavBlob, filename);
+      updateStreamLogItem(item.id, { savedWav: true, wavFilename: filename });
+    },
+    [downloadStreamWavBlob, updateStreamLogItem]
+  );
+
+  const handleSaveMergedStreamWav = useCallback(async () => {
+    const readyItems = [...streamLogs]
+      .reverse()
+      .filter((item): item is StreamUtteranceItem & { wavBlob: Blob } =>
+        Boolean(item.wavBlob)
+      );
+    if (readyItems.length === 0) return;
+
+    setIsExportingMergedStreamWav(true);
+    try {
+      const mergedBlob =
+        readyItems.length === 1
+          ? readyItems[0].wavBlob
+          : await mergeWavBlobs(readyItems.map((i) => i.wavBlob));
+      const speakerLabel = selectedSpeakerIdRef.current || 'CeVIO';
+      const filename = buildAudioFilename(
+        `配信まとめ_${readyItems.length}件`,
+        speakerLabel,
+        new Date(),
+        filenameSeparatorRef.current,
+        'wav'
+      );
+      downloadStreamWavBlob(mergedBlob, filename);
+    } catch (err) {
+      setStreamError(
+        err instanceof Error
+          ? err.message
+          : '配信音声の結合 WAV 保存に失敗しました。'
+      );
+    } finally {
+      setIsExportingMergedStreamWav(false);
+    }
+  }, [downloadStreamWavBlob, streamLogs]);
+
   const drainStreamSynthQueue = useCallback(async () => {
     if (isSynthWorkerRunningRef.current) return;
     isSynthWorkerRunningRef.current = true;
@@ -1182,6 +1277,7 @@ export function ExternalTtsWorkspace({
           if (!isStreamingRef.current || signal?.aborted) {
             continue;
           }
+
           const audioUrl = URL.createObjectURL(wavBlob);
           streamPlayQueueRef.current.push({
             id: next.id,
@@ -1189,6 +1285,25 @@ export function ExternalTtsWorkspace({
             audioUrl,
           });
           void drainStreamPlayQueue();
+
+          const wavFilename = buildAudioFilename(
+            next.text,
+            castId,
+            new Date(),
+            filenameSeparatorRef.current,
+            'wav'
+          );
+          const shouldAutoSave = streamAutoSaveWavRef.current;
+          if (shouldAutoSave) {
+            window.setTimeout(() => {
+              downloadStreamWavBlob(wavBlob, wavFilename);
+            }, 0);
+          }
+          updateStreamLogItem(next.id, {
+            wavBlob,
+            wavFilename,
+            savedWav: shouldAutoSave,
+          });
         } catch (err) {
           if (isStreamingRef.current && !signal?.aborted) {
             updateStreamLogItem(next.id, {
@@ -1204,7 +1319,7 @@ export function ExternalTtsWorkspace({
     } finally {
       isSynthWorkerRunningRef.current = false;
     }
-  }, [drainStreamPlayQueue, updateStreamLogItem]);
+  }, [downloadStreamWavBlob, drainStreamPlayQueue, updateStreamLogItem]);
 
   const enqueueStreamUtterance = useCallback(
     (rawText: string) => {
@@ -3338,6 +3453,22 @@ export function ExternalTtsWorkspace({
                 </button>
               </div>
             </div>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-0.5">
+              <label className="inline-flex items-center gap-2 text-xs text-[#374151] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={streamAutoSaveWav}
+                  onChange={(e) => setStreamAutoSaveWav(e.target.checked)}
+                  className="accent-[#0F8A5F] rounded"
+                />
+                <span className="font-medium">
+                  配信の変換音声を WAV で自動保存
+                </span>
+                <span className="text-[11px] text-[#6B7280]">
+                  （ON にしておくと、CeVIO AI で変換した発話ごとに自動で WAV ファイルをダウンロード保存します）
+                </span>
+              </label>
+            </div>
             {!supportsSinkId && (
               <p className="text-[11px] text-[#6B7280]">
                 ※お使いのブラウザはオーディオ出力デバイス指定（setSinkId）に対応していないため、システムの既定出力へ再生されます（Chrome / Edge を推奨）。
@@ -3644,6 +3775,17 @@ export function ExternalTtsWorkspace({
                     <label className="inline-flex items-center gap-1.5 cursor-pointer select-none whitespace-nowrap">
                       <input
                         type="checkbox"
+                        checked={streamAutoSaveWav}
+                        onChange={(e) =>
+                          setStreamAutoSaveWav(e.target.checked)
+                        }
+                        className="accent-[#0F8A5F] rounded"
+                      />
+                      <span>WAVを自動保存</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer select-none whitespace-nowrap">
+                      <input
+                        type="checkbox"
                         checked={streamAppendToTextBox}
                         onChange={(e) =>
                           setStreamAppendToTextBox(e.target.checked)
@@ -3667,6 +3809,21 @@ export function ExternalTtsWorkspace({
                         />
                         <span>再生中はマイク一時停止</span>
                       </label>
+                    )}
+                    {streamLogs.some((item) => Boolean(item.wavBlob)) && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveMergedStreamWav()}
+                        disabled={isExportingMergedStreamWav}
+                        className="inline-flex items-center gap-1 text-[#0F8A5F] hover:underline disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <Download className="w-3 h-3" aria-hidden="true" />
+                        <span>
+                          {isExportingMergedStreamWav
+                            ? '結合中...'
+                            : 'まとめてWAV保存'}
+                        </span>
+                      </button>
                     )}
                     {isStreaming &&
                       streamLogs.some((item) => item.status === 'queued') && (
@@ -3824,7 +3981,23 @@ export function ExternalTtsWorkspace({
                             </span>
                           )}
                         </div>
-                        <span className="shrink-0 text-[11px] font-medium whitespace-nowrap">
+                        <div className="flex items-center gap-2 shrink-0 text-[11px] font-medium whitespace-nowrap">
+                          {item.savedWav && (
+                            <span className="text-[10px] font-medium text-[#0F8A5F] bg-[#ECFDF5] border border-[#A7F3D0] px-1.5 py-0.5 rounded">
+                              WAV保存済
+                            </span>
+                          )}
+                          {item.wavBlob && (
+                            <button
+                              type="button"
+                              onClick={() => handleSaveStreamLogWav(item)}
+                              title="この発話の WAV ファイルを保存"
+                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] text-[#374151] bg-white border border-[#D1D5DB] rounded hover:bg-[#F9FAFB] transition-colors"
+                            >
+                              <Download className="w-3 h-3" aria-hidden="true" />
+                              <span>WAV</span>
+                            </button>
+                          )}
                           {item.status === 'queued' && (
                             <span className="text-[#6B7280]">待機中</span>
                           )}
@@ -3849,7 +4022,7 @@ export function ExternalTtsWorkspace({
                           {item.status === 'error' && (
                             <span className="text-[#DC2626]">エラー</span>
                           )}
-                        </span>
+                        </div>
                       </div>
                     ))}
                   </div>
