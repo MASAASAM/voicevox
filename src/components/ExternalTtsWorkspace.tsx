@@ -23,7 +23,10 @@ import {
   Layers,
   Link2,
   Loader2,
+  Mic,
+  MicOff,
   Play,
+  Radio,
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
@@ -93,6 +96,144 @@ interface ExternalSynthesisJob {
 
 const DEFAULT_STYLE_VALUE = DEFAULT_CEVIO_STYLE_ID;
 
+interface BrowserSpeechRecognitionAlternative {
+  transcript: string;
+  confidence: number;
+}
+
+interface BrowserSpeechRecognitionResult {
+  isFinal: boolean;
+  length: number;
+  [index: number]: BrowserSpeechRecognitionAlternative;
+}
+
+interface BrowserSpeechRecognitionResultList {
+  length: number;
+  [index: number]: BrowserSpeechRecognitionResult;
+}
+
+interface BrowserSpeechRecognitionEvent {
+  resultIndex: number;
+  results: BrowserSpeechRecognitionResultList;
+}
+
+interface BrowserSpeechRecognitionErrorEvent {
+  error: string;
+  message?: string;
+}
+
+interface BrowserSpeechRecognition {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onstart: (() => void) | null;
+  onresult: ((event: BrowserSpeechRecognitionEvent) => void) | null;
+  onerror: ((event: BrowserSpeechRecognitionErrorEvent) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+type BrowserSpeechRecognitionCtor = new () => BrowserSpeechRecognition;
+
+function getSpeechRecognitionConstructor(): BrowserSpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as {
+    SpeechRecognition?: BrowserSpeechRecognitionCtor;
+    webkitSpeechRecognition?: BrowserSpeechRecognitionCtor;
+  };
+  return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
+}
+
+function appendVoiceSegment(
+  base: string,
+  chunk: string,
+  useNewline: boolean
+): string {
+  const trimmed = chunk.trim();
+  if (!trimmed) return base;
+  if (!base) return trimmed;
+  if (useNewline) {
+    return base.endsWith('\n') ? `${base}${trimmed}` : `${base}\n${trimmed}`;
+  }
+  return `${base}${trimmed}`;
+}
+
+interface AudioOutputDeviceOption {
+  deviceId: string;
+  label: string;
+}
+
+type StreamUtteranceStatus =
+  | 'queued'
+  | 'synthesizing'
+  | 'playing'
+  | 'done'
+  | 'error';
+
+interface StreamUtteranceItem {
+  id: string;
+  text: string;
+  status: StreamUtteranceStatus;
+  errorMessage?: string;
+  createdAt: string;
+}
+
+const CEVIO_OUTPUT_DEVICE_STORAGE_KEY = 'vv-studio-cevio-output-device-id';
+
+function isSetSinkIdSupported(): boolean {
+  return (
+    typeof HTMLMediaElement !== 'undefined' &&
+    'setSinkId' in HTMLMediaElement.prototype
+  );
+}
+
+function createTestToneWavBlob(): Blob {
+  const sampleRate = 44100;
+  const durationSec = 0.28;
+  const numSamples = Math.floor(sampleRate * durationSec);
+  const buffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(buffer);
+
+  const writeStr = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i++) {
+      view.setUint8(offset + i, s.charCodeAt(i));
+    }
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + numSamples * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, numSamples * 2, true);
+
+  const half = Math.floor(numSamples / 2);
+  for (let i = 0; i < numSamples; i++) {
+    const t = i / sampleRate;
+    const freq = i < half ? 523.25 : 659.25; // C5 -> E5 gentle chime
+    const localPos = i < half ? i / half : (i - half) / (numSamples - half);
+    const env = Math.sin(Math.PI * localPos);
+    const sample = Math.sin(2 * Math.PI * freq * t) * env * 0.22;
+    view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, sample)) * 32767, true);
+  }
+
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+function formatTimeHHMMSS(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
 export function ExternalTtsWorkspace({
   onSendToVideo,
 }: ExternalTtsWorkspaceProps) {
@@ -131,6 +272,81 @@ export function ExternalTtsWorkspace({
   const [fileLoadError, setFileLoadError] = useState<string | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Voice input (Web Speech API) states & refs
+  const [isVoiceInputActive, setIsVoiceInputActive] = useState<boolean>(false);
+  const [voiceInputError, setVoiceInputError] = useState<string | null>(null);
+  const [voiceNewlinePerUtterance, setVoiceNewlinePerUtterance] =
+    useState<boolean>(true);
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const shouldContinueVoiceRef = useRef<boolean>(false);
+  const voiceConfirmedTextRef = useRef<string>('');
+  const latestTextInputRef = useRef<string>('');
+  const voiceNewlineRef = useRef<boolean>(true);
+  const voiceRestartTimerRef = useRef<number | null>(null);
+  const isVoiceInputSupported = useMemo(
+    () => getSpeechRecognitionConstructor() !== null,
+    []
+  );
+
+  // External audio output device selection & live streaming ('配信') states
+  const supportsSinkId = useMemo(() => isSetSinkIdSupported(), []);
+  const [audioOutputDevices, setAudioOutputDevices] = useState<
+    AudioOutputDeviceOption[]
+  >([]);
+  const [hasNamedOutputDevices, setHasNamedOutputDevices] =
+    useState<boolean>(false);
+  const [isRefreshingOutputDevices, setIsRefreshingOutputDevices] =
+    useState<boolean>(false);
+  const [outputDeviceError, setOutputDeviceError] = useState<string | null>(
+    null
+  );
+  const [isTestingOutputDevice, setIsTestingOutputDevice] =
+    useState<boolean>(false);
+  const [selectedOutputDeviceId, setSelectedOutputDeviceId] = useState<string>(
+    () => {
+      if (typeof window === 'undefined') return 'default';
+      try {
+        return (
+          window.localStorage.getItem(CEVIO_OUTPUT_DEVICE_STORAGE_KEY) ||
+          'default'
+        );
+      } catch {
+        return 'default';
+      }
+    }
+  );
+
+  const [isStreaming, setIsStreaming] = useState<boolean>(false);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const [streamInterimText, setStreamInterimText] = useState<string>('');
+  const [streamLogs, setStreamLogs] = useState<StreamUtteranceItem[]>([]);
+  const [streamPauseMicOnPlay, setStreamPauseMicOnPlay] =
+    useState<boolean>(false);
+  const [streamAppendToTextBox, setStreamAppendToTextBox] =
+    useState<boolean>(false);
+
+  const isStreamingRef = useRef<boolean>(false);
+  const isMicPausedForPlaybackRef = useRef<boolean>(false);
+  const streamRecognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const streamRestartTimerRef = useRef<number | null>(null);
+  const streamAbortRef = useRef<AbortController | null>(null);
+  const streamAudioRef = useRef<HTMLAudioElement | null>(null);
+  const streamSynthQueueRef = useRef<Array<{ id: string; text: string }>>([]);
+  const streamPlayQueueRef = useRef<
+    Array<{ id: string; text: string; audioUrl: string }>
+  >([]);
+  const isSynthWorkerRunningRef = useRef<boolean>(false);
+  const isPlayWorkerRunningRef = useRef<boolean>(false);
+  const selectedStyleIdRef = useRef<string>(DEFAULT_STYLE_VALUE);
+  const cevioParamsRef = useRef<CevioVoiceParams>(DEFAULT_CEVIO_PARAMS);
+  const currentConfigRef = useRef<ExternalTtsConnectionConfig>({
+    mode: 'bridge',
+    bridgeUrl: DEFAULT_CEVIO_BRIDGE_URL,
+  });
+  const selectedOutputDeviceIdRef = useRef<string>('default');
+  const streamPauseMicOnPlayRef = useRef<boolean>(false);
+  const streamAppendToTextBoxRef = useRef<boolean>(false);
 
   // CeVIO AI voice parameters
   const [showParams, setShowParams] = useState<boolean>(false);
@@ -182,13 +398,686 @@ export function ExternalTtsWorkspace({
     selectedSpeakerIdRef.current = selectedSpeakerId;
   }, [selectedSpeakerId]);
 
-  const currentOrigin =
-    typeof window !== 'undefined' ? window.location.origin : '';
+  useEffect(() => {
+    selectedStyleIdRef.current = selectedStyleId;
+  }, [selectedStyleId]);
 
-  const registerUrl = (url: string) => {
-    createdUrlsRef.current.add(url);
-    return url;
-  };
+  useEffect(() => {
+    cevioParamsRef.current = cevioParams;
+  }, [cevioParams]);
+
+  useEffect(() => {
+    currentConfigRef.current = {
+      mode: connectionMode,
+      bridgeUrl: bridgeUrl.trim() || DEFAULT_CEVIO_BRIDGE_URL,
+    };
+  }, [bridgeUrl, connectionMode]);
+
+  useEffect(() => {
+    selectedOutputDeviceIdRef.current = selectedOutputDeviceId;
+    try {
+      window.localStorage.setItem(
+        CEVIO_OUTPUT_DEVICE_STORAGE_KEY,
+        selectedOutputDeviceId
+      );
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+  }, [selectedOutputDeviceId]);
+
+  useEffect(() => {
+    streamPauseMicOnPlayRef.current = streamPauseMicOnPlay;
+  }, [streamPauseMicOnPlay]);
+
+  useEffect(() => {
+    streamAppendToTextBoxRef.current = streamAppendToTextBox;
+  }, [streamAppendToTextBox]);
+
+  useEffect(() => {
+    latestTextInputRef.current = textInput;
+  }, [textInput]);
+
+  useEffect(() => {
+    voiceNewlineRef.current = voiceNewlinePerUtterance;
+  }, [voiceNewlinePerUtterance]);
+
+  const refreshAudioOutputDevices = useCallback(
+    async (requestMicPermission = false): Promise<boolean> => {
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.mediaDevices?.enumerateDevices
+      ) {
+        setAudioOutputDevices([
+          { deviceId: 'default', label: 'システム既定の出力デバイス' },
+        ]);
+        return false;
+      }
+
+      setIsRefreshingOutputDevices(true);
+      setOutputDeviceError(null);
+      try {
+        if (requestMicPermission && navigator.mediaDevices.getUserMedia) {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: true,
+          });
+          stream.getTracks().forEach((track) => track.stop());
+        }
+
+        const allDevices = await navigator.mediaDevices.enumerateDevices();
+        const outputs = allDevices.filter((d) => d.kind === 'audiooutput');
+        const hasAnyLabel = outputs.some((d) => d.label.trim().length > 0);
+        setHasNamedOutputDevices(hasAnyLabel);
+
+        const mapped: AudioOutputDeviceOption[] = [];
+        const seenIds = new Set<string>();
+        let unnamedCount = 0;
+
+        for (const d of outputs) {
+          const id = d.deviceId || 'default';
+          if (seenIds.has(id)) continue;
+          seenIds.add(id);
+          let label = d.label.trim();
+          if (!label) {
+            if (id === 'default') {
+              label = 'システム既定の出力デバイス';
+            } else if (id === 'communications') {
+              label = '通信用既定の出力デバイス';
+            } else {
+              unnamedCount += 1;
+              label = `オーディオ出力デバイス ${unnamedCount}`;
+            }
+          }
+          mapped.push({ deviceId: id, label });
+        }
+
+        if (mapped.length === 0) {
+          mapped.push({
+            deviceId: 'default',
+            label: 'システム既定の出力デバイス',
+          });
+        }
+
+        setAudioOutputDevices(mapped);
+        setSelectedOutputDeviceId((prev) =>
+          mapped.some((opt) => opt.deviceId === prev)
+            ? prev
+            : mapped[0].deviceId
+        );
+        return true;
+      } catch (err) {
+        if (requestMicPermission) {
+          setOutputDeviceError(
+            'マイク権限が拒否されたため出力デバイス名を取得できませんでした。ブラウザの権限設定を確認してください。'
+          );
+        } else if (err instanceof Error && err.message) {
+          setOutputDeviceError(
+            `出力デバイスの取得に失敗しました: ${err.message}`
+          );
+        }
+        return false;
+      } finally {
+        setIsRefreshingOutputDevices(false);
+      }
+    },
+    []
+  );
+
+  const handleTestOutputDevice = useCallback(async () => {
+    setOutputDeviceError(null);
+    setIsTestingOutputDevice(true);
+    const wavBlob = createTestToneWavBlob();
+    const url = URL.createObjectURL(wavBlob);
+    try {
+      const audio = new Audio(url);
+      const sinkId = selectedOutputDeviceIdRef.current;
+      if (
+        sinkId &&
+        sinkId !== 'default' &&
+        typeof audio.setSinkId === 'function'
+      ) {
+        await audio.setSinkId(sinkId);
+      }
+      await new Promise<void>((resolve, reject) => {
+        audio.onended = () => resolve();
+        audio.onerror = () =>
+          reject(new Error('選択した出力デバイスでテスト音を再生できませんでした。'));
+        audio.play().catch(reject);
+      });
+    } catch (err) {
+      setOutputDeviceError(
+        err instanceof Error
+          ? err.message
+          : 'テスト音の出力に失敗しました。'
+      );
+    } finally {
+      URL.revokeObjectURL(url);
+      setIsTestingOutputDevice(false);
+    }
+  }, []);
+
+  const stopVoiceInput = useCallback(() => {
+    shouldContinueVoiceRef.current = false;
+    if (voiceRestartTimerRef.current !== null) {
+      window.clearTimeout(voiceRestartTimerRef.current);
+      voiceRestartTimerRef.current = null;
+    }
+    voiceConfirmedTextRef.current = latestTextInputRef.current;
+    const rec = recognitionRef.current;
+    recognitionRef.current = null;
+    if (rec) {
+      rec.onend = null;
+      rec.onerror = null;
+      rec.onresult = null;
+      try {
+        rec.stop();
+      } catch {
+        try {
+          rec.abort();
+        } catch {
+          // Ignore stop/abort errors when already ended
+        }
+      }
+    }
+    setIsVoiceInputActive(false);
+  }, []);
+
+  const spawnVoiceRecognition = useCallback(
+    (Ctor: BrowserSpeechRecognitionCtor) => {
+      if (!shouldContinueVoiceRef.current) return;
+
+      const recognition = new Ctor();
+      recognition.lang = 'ja-JP';
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognitionRef.current = recognition;
+
+      let lastFinalIndex = -1;
+
+      recognition.onstart = () => {
+        setIsVoiceInputActive(true);
+        setVoiceInputError(null);
+      };
+
+      recognition.onresult = (event: BrowserSpeechRecognitionEvent) => {
+        const interimParts: string[] = [];
+        const startIdx = Math.max(event.resultIndex, 0);
+
+        for (let i = startIdx; i < event.results.length; i++) {
+          const result = event.results[i];
+          if (!result || result.length === 0) continue;
+          const transcript = result[0]?.transcript ?? '';
+          if (result.isFinal) {
+            if (i > lastFinalIndex) {
+              const trimmed = transcript.trim();
+              if (trimmed) {
+                voiceConfirmedTextRef.current = appendVoiceSegment(
+                  voiceConfirmedTextRef.current,
+                  trimmed,
+                  voiceNewlineRef.current
+                );
+              }
+              lastFinalIndex = i;
+            }
+          } else if (transcript) {
+            interimParts.push(transcript);
+          }
+        }
+
+        const interimText = interimParts.join('').trim();
+        const nextDisplay = interimText
+          ? appendVoiceSegment(
+              voiceConfirmedTextRef.current,
+              interimText,
+              voiceNewlineRef.current
+            )
+          : voiceConfirmedTextRef.current;
+
+        latestTextInputRef.current = nextDisplay;
+        setTextInput(nextDisplay);
+        setLoadedFileName(null);
+      };
+
+      recognition.onerror = (event: BrowserSpeechRecognitionErrorEvent) => {
+        const code = event.error;
+        if (code === 'no-speech') {
+          return;
+        }
+        if (code === 'aborted' && !shouldContinueVoiceRef.current) {
+          return;
+        }
+
+        shouldContinueVoiceRef.current = false;
+        if (voiceRestartTimerRef.current !== null) {
+          window.clearTimeout(voiceRestartTimerRef.current);
+          voiceRestartTimerRef.current = null;
+        }
+        setIsVoiceInputActive(false);
+
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          setVoiceInputError(
+            'マイクの使用が許可されていません。ブラウザの権限設定からマイクを許可して再度お試しください。'
+          );
+        } else if (code === 'audio-capture') {
+          setVoiceInputError(
+            'マイクが検出できませんでした。マイクの接続状態を確認してください。'
+          );
+        } else if (code === 'network') {
+          setVoiceInputError(
+            '音声認識サービスへの接続に失敗しました。ネットワーク環境を確認してください。'
+          );
+        } else if (code === 'language-not-supported') {
+          setVoiceInputError('お使いのブラウザは日本語の音声認識に対応していません。');
+        } else {
+          setVoiceInputError(`音声入力エラーが発生しました (${code})。`);
+        }
+      };
+
+      recognition.onend = () => {
+        voiceConfirmedTextRef.current = latestTextInputRef.current;
+        if (recognitionRef.current === recognition) {
+          recognitionRef.current = null;
+        }
+        if (shouldContinueVoiceRef.current) {
+          voiceRestartTimerRef.current = window.setTimeout(() => {
+            voiceRestartTimerRef.current = null;
+            if (shouldContinueVoiceRef.current) {
+              spawnVoiceRecognition(Ctor);
+            }
+          }, 150);
+        } else {
+          setIsVoiceInputActive(false);
+        }
+      };
+
+      try {
+        recognition.start();
+      } catch {
+        shouldContinueVoiceRef.current = false;
+        recognitionRef.current = null;
+        setIsVoiceInputActive(false);
+        setVoiceInputError('音声入力を開始できませんでした。少し待ってから再度お試しください。');
+      }
+    },
+    []
+  );
+
+  const handleToggleVoiceInput = useCallback(() => {
+    if (isVoiceInputActive || shouldContinueVoiceRef.current) {
+      stopVoiceInput();
+      return;
+    }
+
+    const Ctor = getSpeechRecognitionConstructor();
+    if (!Ctor) {
+      setVoiceInputError(
+        'お使いのブラウザは音声入力（Web Speech API）に対応していません。Chrome / Edge 等の対応ブラウザをご利用ください。'
+      );
+      return;
+    }
+
+    setVoiceInputError(null);
+    voiceConfirmedTextRef.current = latestTextInputRef.current;
+    shouldContinueVoiceRef.current = true;
+    spawnVoiceRecognition(Ctor);
+  }, [isVoiceInputActive, spawnVoiceRecognition, stopVoiceInput]);
+
+  useEffect(() => {
+    if (isGenerating || isTesting || isStreaming) {
+      stopVoiceInput();
+    }
+  }, [isGenerating, isStreaming, isTesting, stopVoiceInput]);
+
+  const stopStreamRecognitionOnly = useCallback(() => {
+    if (streamRestartTimerRef.current !== null) {
+      window.clearTimeout(streamRestartTimerRef.current);
+      streamRestartTimerRef.current = null;
+    }
+    const rec = streamRecognitionRef.current;
+    streamRecognitionRef.current = null;
+    if (rec) {
+      rec.onend = null;
+      rec.onerror = null;
+      rec.onresult = null;
+      try {
+        rec.stop();
+      } catch {
+        try {
+          rec.abort();
+        } catch {
+          // Ignore stop/abort errors
+        }
+      }
+    }
+  }, []);
+
+  const updateStreamLogItem = useCallback(
+    (id: string, patch: Partial<StreamUtteranceItem>) => {
+      setStreamLogs((prev) =>
+        prev.map((item) => (item.id === id ? { ...item, ...patch } : item))
+      );
+    },
+    []
+  );
+
+  const spawnStreamRecognitionRef = useRef<
+    ((Ctor: BrowserSpeechRecognitionCtor) => void) | null
+  >(null);
+
+  const drainStreamPlayQueue = useCallback(async () => {
+    if (isPlayWorkerRunningRef.current) return;
+    isPlayWorkerRunningRef.current = true;
+
+    try {
+      while (isStreamingRef.current && streamPlayQueueRef.current.length > 0) {
+        const next = streamPlayQueueRef.current.shift()!;
+        const signal = streamAbortRef.current?.signal;
+        if (!isStreamingRef.current || signal?.aborted) {
+          URL.revokeObjectURL(next.audioUrl);
+          continue;
+        }
+
+        if (streamPauseMicOnPlayRef.current) {
+          isMicPausedForPlaybackRef.current = true;
+          stopStreamRecognitionOnly();
+          setStreamInterimText('');
+        }
+
+        updateStreamLogItem(next.id, { status: 'playing' });
+
+        try {
+          const audio = new Audio(next.audioUrl);
+          streamAudioRef.current = audio;
+          const sinkId = selectedOutputDeviceIdRef.current;
+          if (
+            sinkId &&
+            sinkId !== 'default' &&
+            typeof audio.setSinkId === 'function'
+          ) {
+            await audio.setSinkId(sinkId);
+          }
+
+          await new Promise<void>((resolve, reject) => {
+            if (!isStreamingRef.current || signal?.aborted) {
+              resolve();
+              return;
+            }
+            const onAbort = () => {
+              audio.pause();
+              audio.currentTime = 0;
+              cleanup();
+              resolve();
+            };
+            const cleanup = () => {
+              signal?.removeEventListener('abort', onAbort);
+              audio.onended = null;
+              audio.onerror = null;
+              if (streamAudioRef.current === audio) {
+                streamAudioRef.current = null;
+              }
+            };
+            signal?.addEventListener('abort', onAbort, { once: true });
+            audio.onended = () => {
+              cleanup();
+              resolve();
+            };
+            audio.onerror = () => {
+              cleanup();
+              reject(new Error('外部オーディオ出力への再生に失敗しました。'));
+            };
+            audio.play().catch((err) => {
+              cleanup();
+              reject(
+                err instanceof Error
+                  ? err
+                  : new Error('音声再生を開始できませんでした。')
+              );
+            });
+          });
+
+          if (isStreamingRef.current && !signal?.aborted) {
+            updateStreamLogItem(next.id, { status: 'done' });
+          }
+        } catch (err) {
+          if (isStreamingRef.current && !signal?.aborted) {
+            updateStreamLogItem(next.id, {
+              status: 'error',
+              errorMessage:
+                err instanceof Error ? err.message : '出力に失敗しました。',
+            });
+          }
+        } finally {
+          URL.revokeObjectURL(next.audioUrl);
+        }
+      }
+    } finally {
+      isPlayWorkerRunningRef.current = false;
+      if (
+        isStreamingRef.current &&
+        isMicPausedForPlaybackRef.current &&
+        streamPlayQueueRef.current.length === 0
+      ) {
+        isMicPausedForPlaybackRef.current = false;
+        const Ctor = getSpeechRecognitionConstructor();
+        if (Ctor && spawnStreamRecognitionRef.current) {
+          spawnStreamRecognitionRef.current(Ctor);
+        }
+      }
+    }
+  }, [stopStreamRecognitionOnly, updateStreamLogItem]);
+
+  const drainStreamSynthQueue = useCallback(async () => {
+    if (isSynthWorkerRunningRef.current) return;
+    isSynthWorkerRunningRef.current = true;
+
+    try {
+      while (isStreamingRef.current && streamSynthQueueRef.current.length > 0) {
+        const next = streamSynthQueueRef.current.shift()!;
+        const signal = streamAbortRef.current?.signal;
+        if (!isStreamingRef.current || signal?.aborted) continue;
+
+        const castId = selectedSpeakerIdRef.current;
+        if (!castId) {
+          updateStreamLogItem(next.id, {
+            status: 'error',
+            errorMessage: '話者が選択されていません。',
+          });
+          continue;
+        }
+
+        updateStreamLogItem(next.id, { status: 'synthesizing' });
+
+        try {
+          const wavBlob = await synthesizeCevioSpeech(
+            currentConfigRef.current,
+            {
+              text: next.text,
+              cast: castId,
+              styleName: selectedStyleIdRef.current,
+              params: cevioParamsRef.current,
+            },
+            signal
+          );
+          if (!isStreamingRef.current || signal?.aborted) {
+            continue;
+          }
+          const audioUrl = URL.createObjectURL(wavBlob);
+          streamPlayQueueRef.current.push({
+            id: next.id,
+            text: next.text,
+            audioUrl,
+          });
+          void drainStreamPlayQueue();
+        } catch (err) {
+          if (isStreamingRef.current && !signal?.aborted) {
+            updateStreamLogItem(next.id, {
+              status: 'error',
+              errorMessage:
+                err instanceof Error
+                  ? err.message
+                  : 'CeVIO AI での音声合成に失敗しました。',
+            });
+          }
+        }
+      }
+    } finally {
+      isSynthWorkerRunningRef.current = false;
+    }
+  }, [drainStreamPlayQueue, updateStreamLogItem]);
+
+  const enqueueStreamUtterance = useCallback(
+    (rawText: string) => {
+      const text = rawText.trim();
+      if (!text || !isStreamingRef.current) return;
+
+      const id = `stream-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const item: StreamUtteranceItem = {
+        id,
+        text,
+        status: 'queued',
+        createdAt: formatTimeHHMMSS(new Date()),
+      };
+      setStreamLogs((prev) => [item, ...prev].slice(0, 30));
+
+      if (streamAppendToTextBoxRef.current) {
+        const nextText = appendVoiceSegment(
+          latestTextInputRef.current,
+          text,
+          true
+        );
+        latestTextInputRef.current = nextText;
+        voiceConfirmedTextRef.current = nextText;
+        setTextInput(nextText);
+        setLoadedFileName(null);
+      }
+
+      streamSynthQueueRef.current.push({ id, text });
+      void drainStreamSynthQueue();
+    },
+    [drainStreamSynthQueue]
+  );
+
+  const stopStreaming = useCallback(() => {
+    isStreamingRef.current = false;
+    isMicPausedForPlaybackRef.current = false;
+    stopStreamRecognitionOnly();
+
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+
+    if (streamAudioRef.current) {
+      streamAudioRef.current.pause();
+      streamAudioRef.current.currentTime = 0;
+      streamAudioRef.current = null;
+    }
+
+    streamSynthQueueRef.current = [];
+    for (const queued of streamPlayQueueRef.current) {
+      URL.revokeObjectURL(queued.audioUrl);
+    }
+    streamPlayQueueRef.current = [];
+
+    setStreamInterimText('');
+    setIsStreaming(false);
+  }, [stopStreamRecognitionOnly]);
+
+  const spawnStreamRecognition = useCallback(
+    (Ctor: BrowserSpeechRecognitionCtor) => {
+      if (!isStreamingRef.current || isMicPausedForPlaybackRef.current) return;
+
+      const recognition = new Ctor();
+      recognition.lang = 'ja-JP';
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      streamRecognitionRef.current = recognition;
+
+      let lastFinalIndex = -1;
+
+      recognition.onstart = () => {
+        setStreamError(null);
+      };
+
+      recognition.onresult = (event: BrowserSpeechRecognitionEvent) => {
+        if (!isStreamingRef.current) return;
+        const interimParts: string[] = [];
+        const startIdx = Math.max(event.resultIndex, 0);
+
+        for (let i = startIdx; i < event.results.length; i++) {
+          const result = event.results[i];
+          if (!result || result.length === 0) continue;
+          const transcript = result[0]?.transcript ?? '';
+          if (result.isFinal) {
+            if (i > lastFinalIndex) {
+              const trimmed = transcript.trim();
+              if (trimmed) {
+                enqueueStreamUtterance(trimmed);
+              }
+              lastFinalIndex = i;
+            }
+          } else if (transcript) {
+            interimParts.push(transcript);
+          }
+        }
+
+        setStreamInterimText(interimParts.join('').trim());
+      };
+
+      recognition.onerror = (event: BrowserSpeechRecognitionErrorEvent) => {
+        const code = event.error;
+        if (code === 'no-speech') return;
+        if (
+          code === 'aborted' &&
+          (!isStreamingRef.current || isMicPausedForPlaybackRef.current)
+        ) {
+          return;
+        }
+
+        stopStreaming();
+
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          setStreamError(
+            'マイクの使用が許可されていません。ブラウザの権限設定からマイクを許可して再度お試しください。'
+          );
+        } else if (code === 'audio-capture') {
+          setStreamError(
+            'マイクが検出できませんでした。マイクの接続状態を確認してください。'
+          );
+        } else if (code === 'network') {
+          setStreamError(
+            '音声認識サービスへの接続に失敗しました。ネットワーク環境を確認してください。'
+          );
+        } else {
+          setStreamError(`配信中の音声認識でエラーが発生しました (${code})。`);
+        }
+      };
+
+      recognition.onend = () => {
+        if (streamRecognitionRef.current === recognition) {
+          streamRecognitionRef.current = null;
+        }
+        setStreamInterimText('');
+        if (isStreamingRef.current && !isMicPausedForPlaybackRef.current) {
+          streamRestartTimerRef.current = window.setTimeout(() => {
+            streamRestartTimerRef.current = null;
+            if (isStreamingRef.current && !isMicPausedForPlaybackRef.current) {
+              spawnStreamRecognition(Ctor);
+            }
+          }, 150);
+        }
+      };
+
+      try {
+        recognition.start();
+      } catch {
+        stopStreaming();
+        setStreamError('配信用の音声認識を開始できませんでした。再度お試しください。');
+      }
+    },
+    [enqueueStreamUtterance, stopStreaming]
+  );
+
+  useEffect(() => {
+    spawnStreamRecognitionRef.current = spawnStreamRecognition;
+  }, [spawnStreamRecognition]);
 
   const stopPlayback = useCallback(() => {
     if (audioRef.current) {
@@ -198,6 +1087,69 @@ export function ExternalTtsWorkspace({
     }
     setPlayingJobId(null);
   }, []);
+
+  const handleToggleStreaming = useCallback(async () => {
+    if (isStreaming || isStreamingRef.current) {
+      stopStreaming();
+      return;
+    }
+
+    if (connectionState !== 'connected' || !selectedSpeakerIdRef.current) {
+      setStreamError('配信を開始する前に CeVIO AI へ接続し、話者を選択してください。');
+      return;
+    }
+
+    const Ctor = getSpeechRecognitionConstructor();
+    if (!Ctor) {
+      setStreamError(
+        'お使いのブラウザは低負荷リアルタイム音声認識（Web Speech API）に対応していません。Chrome / Edge をご利用ください。'
+      );
+      return;
+    }
+
+    stopVoiceInput();
+    stopPlayback();
+    setStreamError(null);
+    setStreamInterimText('');
+
+    if (!hasNamedOutputDevices) {
+      await refreshAudioOutputDevices(true);
+    }
+
+    streamAbortRef.current = new AbortController();
+    isStreamingRef.current = true;
+    isMicPausedForPlaybackRef.current = false;
+    setIsStreaming(true);
+    spawnStreamRecognition(Ctor);
+  }, [
+    connectionState,
+    hasNamedOutputDevices,
+    isStreaming,
+    refreshAudioOutputDevices,
+    spawnStreamRecognition,
+    stopPlayback,
+    stopStreaming,
+    stopVoiceInput,
+  ]);
+
+  const handleClearStreamQueue = useCallback(() => {
+    streamSynthQueueRef.current = [];
+    for (const queued of streamPlayQueueRef.current) {
+      URL.revokeObjectURL(queued.audioUrl);
+    }
+    streamPlayQueueRef.current = [];
+    setStreamLogs((prev) =>
+      prev.filter((item) => item.status !== 'queued')
+    );
+  }, []);
+
+  const currentOrigin =
+    typeof window !== 'undefined' ? window.location.origin : '';
+
+  const registerUrl = (url: string) => {
+    createdUrlsRef.current.add(url);
+    return url;
+  };
 
   const connectAndLoadSpeakers = useCallback(
     async (overrideConfig?: Partial<ExternalTtsConnectionConfig>) => {
@@ -312,11 +1264,26 @@ export function ExternalTtsWorkspace({
       })
       .catch(() => {});
 
+    void refreshAudioOutputDevices(false);
+    const handleDeviceChange = () => {
+      void refreshAudioOutputDevices(false);
+    };
+    navigator.mediaDevices?.addEventListener?.(
+      'devicechange',
+      handleDeviceChange
+    );
+
     return () => {
+      navigator.mediaDevices?.removeEventListener?.(
+        'devicechange',
+        handleDeviceChange
+      );
       capController.abort();
       connectAbortRef.current?.abort();
       synthesisAbortRef.current?.abort();
       testAbortRef.current?.abort();
+      stopVoiceInput();
+      stopStreaming();
       if (audioRef.current) {
         audioRef.current.pause();
         audioRef.current = null;
@@ -433,6 +1400,8 @@ export function ExternalTtsWorkspace({
         decoded = new TextDecoder('shift_jis').decode(buffer);
       }
       const normalized = decoded.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+      latestTextInputRef.current = normalized;
+      voiceConfirmedTextRef.current = normalized;
       setTextInput(normalized);
       setLoadedFileName(file.name);
     } catch {
@@ -938,10 +1907,24 @@ export function ExternalTtsWorkspace({
     connectionState === 'connected' &&
     !isGenerating &&
     !isTesting &&
+    !isStreaming &&
     nonEmptyLines.length > 0 &&
     selectedSpeaker !== null;
 
-  const isBusy = isGenerating || isTesting;
+  const canStartStream =
+    connectionState === 'connected' &&
+    !isGenerating &&
+    !isTesting &&
+    selectedSpeaker !== null;
+
+  const selectedOutputDeviceLabel = useMemo(() => {
+    const found = audioOutputDevices.find(
+      (d) => d.deviceId === selectedOutputDeviceId
+    );
+    return found?.label ?? 'システム既定の出力デバイス';
+  }, [audioOutputDevices, selectedOutputDeviceId]);
+
+  const isBusy = isGenerating || isTesting || isStreaming;
 
   return (
     <div className="max-w-[1120px] mx-auto px-6 py-8 space-y-6">
@@ -1400,7 +2383,7 @@ export function ExternalTtsWorkspace({
         <div className="p-6 space-y-6">
           <div className="space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <label
                   htmlFor="cevio-synthesis-text"
                   className="text-sm font-semibold text-[#111827]"
@@ -1423,6 +2406,40 @@ export function ExternalTtsWorkspace({
                   <FileUp className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>テキストファイルから読み込み</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={handleToggleVoiceInput}
+                  disabled={isGenerating || isTesting || isStreaming}
+                  title={
+                    isVoiceInputSupported
+                      ? 'マイクからの音声入力をそのままテキストボックスへ反映します'
+                      : 'お使いのブラウザは音声入力に対応していません'
+                  }
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap disabled:opacity-40 ${
+                    isVoiceInputActive
+                      ? 'bg-[#DC2626] text-white border-[#DC2626] hover:bg-[#B91C1C]'
+                      : 'bg-white text-[#374151] border-[#D1D5DB] hover:bg-[#F9FAFB]'
+                  }`}
+                >
+                  {isVoiceInputActive ? (
+                    <>
+                      <span
+                        className="w-2 h-2 rounded-full bg-white animate-pulse"
+                        aria-hidden="true"
+                      />
+                      <MicOff className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>音声入力を停止</span>
+                    </>
+                  ) : (
+                    <>
+                      <Mic
+                        className="w-3.5 h-3.5 text-[#0F8A5F]"
+                        aria-hidden="true"
+                      />
+                      <span>音声入力</span>
+                    </>
+                  )}
+                </button>
                 {loadedFileName && (
                   <span className="text-xs text-[#6B7280] truncate max-w-[200px]">
                     読込済み: {loadedFileName}
@@ -1434,11 +2451,52 @@ export function ExternalTtsWorkspace({
               </span>
             </div>
 
+            {isVoiceInputActive && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs bg-[#FEF2F2] border border-[#FECACA] rounded-lg text-[#991B1B]">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    className="w-2 h-2 rounded-full bg-[#DC2626] animate-pulse shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span>
+                    音声入力中（日本語）— 話した内容がそのまま下のテキストボックスに反映されます
+                  </span>
+                </div>
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-[#7F1D1D] cursor-pointer select-none whitespace-nowrap shrink-0">
+                  <input
+                    type="checkbox"
+                    checked={voiceNewlinePerUtterance}
+                    onChange={(e) =>
+                      setVoiceNewlinePerUtterance(e.target.checked)
+                    }
+                    className="accent-[#DC2626] rounded"
+                  />
+                  <span>発話ごとに改行</span>
+                </label>
+              </div>
+            )}
+
+            {voiceInputError && (
+              <p
+                role="alert"
+                className="text-xs text-[#DC2626] flex items-center gap-1.5"
+              >
+                <AlertCircle
+                  className="w-3.5 h-3.5 shrink-0"
+                  aria-hidden="true"
+                />
+                <span>{voiceInputError}</span>
+              </p>
+            )}
+
             <textarea
               id="cevio-synthesis-text"
               value={textInput}
               onChange={(e) => {
-                setTextInput(e.target.value);
+                const nextVal = e.target.value;
+                latestTextInputRef.current = nextVal;
+                voiceConfirmedTextRef.current = nextVal;
+                setTextInput(nextVal);
                 if (loadedFileName) setLoadedFileName(null);
               }}
               onDragOver={handleDragOver}
@@ -1446,11 +2504,13 @@ export function ExternalTtsWorkspace({
               onDrop={handleDrop}
               rows={6}
               disabled={isGenerating}
-              placeholder="ここに CeVIO AI で読み上げたいテキストを入力してください（または .txt ファイルをドラッグ＆ドロップ）。&#10;改行ごとに音声ファイルを作成し、「まとめて作成」で 1 本の結合音声と SRT 字幕を同時生成できます。"
+              placeholder="ここに CeVIO AI で読み上げたいテキストを入力してください（「音声入力」ボタンでのマイク入力、または .txt ファイルのドラッグ＆ドロップにも対応）。&#10;改行ごとに音声ファイルを作成し、「まとめて作成」で 1 本の結合音声と SRT 字幕を同時生成できます。"
               className={`w-full px-4 py-3 text-[15px] leading-relaxed bg-[#F8F9FA] border rounded-lg text-[#111827] placeholder:text-[#9CA3AF] focus:bg-white focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6] disabled:text-[#6B7280] transition-colors resize-y ${
                 isDraggingFile
                   ? 'border-[#0F8A5F] bg-[#0F8A5F]/5'
-                  : 'border-[#E5E7EB]'
+                  : isVoiceInputActive
+                    ? 'border-[#DC2626] bg-white'
+                    : 'border-[#E5E7EB]'
               }`}
             />
 
@@ -1466,6 +2526,8 @@ export function ExternalTtsWorkspace({
                 <button
                   type="button"
                   onClick={() => {
+                    latestTextInputRef.current = '';
+                    voiceConfirmedTextRef.current = '';
                     setTextInput('');
                     setLoadedFileName(null);
                     setFileLoadError(null);
@@ -1551,6 +2613,81 @@ export function ExternalTtsWorkspace({
                 </button>
               </div>
             </div>
+          </div>
+
+          {/* External Audio Output Device Selector (for Live Streaming) */}
+          <div className="pt-3 border-t border-[#F3F4F6] space-y-2">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+              <label
+                htmlFor="cevio-output-device"
+                className="text-xs font-medium text-[#374151] whitespace-nowrap shrink-0"
+              >
+                外部出力（オーディオ出力デバイス）
+              </label>
+              <div className="flex flex-1 flex-wrap items-center gap-2 min-w-0">
+                <select
+                  id="cevio-output-device"
+                  value={selectedOutputDeviceId}
+                  onChange={(e) => setSelectedOutputDeviceId(e.target.value)}
+                  disabled={!supportsSinkId && audioOutputDevices.length <= 1}
+                  className="flex-1 min-w-[220px] h-9 px-3 text-xs text-[#111827] bg-white border border-[#D1D5DB] rounded-lg focus:border-[#0F8A5F] focus:outline-none disabled:bg-[#F3F4F6] disabled:text-[#6B7280]"
+                >
+                  {audioOutputDevices.length === 0 ? (
+                    <option value="default">システム既定の出力デバイス</option>
+                  ) : (
+                    audioOutputDevices.map((dev) => (
+                      <option key={dev.deviceId} value={dev.deviceId}>
+                        {dev.label}
+                      </option>
+                    ))
+                  )}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => void refreshAudioOutputDevices(true)}
+                  disabled={isRefreshingOutputDevices}
+                  title="マイク権限を許可して Windows の全オーディオ出力デバイス名（仮想ケーブル等）を再取得します"
+                  className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium text-[#374151] bg-white border border-[#D1D5DB] rounded-lg hover:bg-[#F9FAFB] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${
+                      isRefreshingOutputDevices ? 'animate-spin' : ''
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {hasNamedOutputDevices ? 'デバイス更新' : 'デバイス名を取得'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleTestOutputDevice()}
+                  disabled={isTestingOutputDevice}
+                  title="選択したオーディオ出力デバイスへ短い確認音を鳴らします"
+                  className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium text-[#374151] bg-white border border-[#D1D5DB] rounded-lg hover:bg-[#F9FAFB] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Volume2 className="w-3.5 h-3.5 text-[#0F8A5F]" aria-hidden="true" />
+                  <span>{isTestingOutputDevice ? '出力中...' : '出力テスト'}</span>
+                </button>
+              </div>
+            </div>
+            {!supportsSinkId && (
+              <p className="text-[11px] text-[#6B7280]">
+                ※お使いのブラウザはオーディオ出力デバイス指定（setSinkId）に対応していないため、システムの既定出力へ再生されます（Chrome / Edge を推奨）。
+              </p>
+            )}
+            {outputDeviceError && (
+              <p
+                role="alert"
+                className="text-xs text-[#DC2626] flex items-center gap-1.5"
+              >
+                <AlertCircle
+                  className="w-3.5 h-3.5 shrink-0"
+                  aria-hidden="true"
+                />
+                <span>{outputDeviceError}</span>
+              </p>
+            )}
           </div>
 
           {/* Voice Parameters Accordion */}
@@ -1786,6 +2923,180 @@ export function ExternalTtsWorkspace({
             />
           )}
 
+          {/* Live Streaming Status Panel */}
+          {(isStreaming || streamError || streamLogs.length > 0) && (
+            <div className="pt-3 border-t border-[#F3F4F6] space-y-2.5">
+              <div
+                className={`rounded-lg border p-3.5 space-y-3 ${
+                  isStreaming
+                    ? 'bg-[#FEF2F2]/70 border-[#FECACA]'
+                    : 'bg-[#F8F9FA] border-[#E5E7EB]'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 text-xs min-w-0">
+                    {isStreaming ? (
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-[#DC2626]">
+                        <span
+                          className="w-2 h-2 rounded-full bg-[#DC2626] animate-pulse"
+                          aria-hidden="true"
+                        />
+                        <span>配信中</span>
+                      </span>
+                    ) : (
+                      <span className="font-semibold text-[#374151]">
+                        配信ログ
+                      </span>
+                    )}
+                    <span className="text-[#9CA3AF]" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="text-[#374151] truncate">
+                      話者: {selectedSpeaker?.name ?? '未選択'}（{resolvedStyleLabel}）
+                    </span>
+                    <span className="text-[#9CA3AF]" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="text-[#374151] truncate max-w-[260px]">
+                      外部出力: {selectedOutputDeviceLabel}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#4B5563]">
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer select-none whitespace-nowrap">
+                      <input
+                        type="checkbox"
+                        checked={streamAppendToTextBox}
+                        onChange={(e) =>
+                          setStreamAppendToTextBox(e.target.checked)
+                        }
+                        className="accent-[#0F8A5F] rounded"
+                      />
+                      <span>テキスト欄にも追記</span>
+                    </label>
+                    <label
+                      className="inline-flex items-center gap-1.5 cursor-pointer select-none whitespace-nowrap"
+                      title="スピーカー出力がマイクに回り込む場合はオンにしてください（仮想オーディオケーブルやヘッドホン利用時はオフ推奨）"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={streamPauseMicOnPlay}
+                        onChange={(e) =>
+                          setStreamPauseMicOnPlay(e.target.checked)
+                        }
+                        className="accent-[#0F8A5F] rounded"
+                      />
+                      <span>再生中はマイク一時停止</span>
+                    </label>
+                    {isStreaming &&
+                      streamLogs.some((item) => item.status === 'queued') && (
+                        <button
+                          type="button"
+                          onClick={handleClearStreamQueue}
+                          className="text-[#DC2626] hover:underline whitespace-nowrap"
+                        >
+                          待機キューをクリア
+                        </button>
+                      )}
+                    {!isStreaming && streamLogs.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStreamLogs([]);
+                          setStreamError(null);
+                        }}
+                        className="text-[#6B7280] hover:text-[#111827] whitespace-nowrap"
+                      >
+                        ログをクリア
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {isStreaming && (
+                  <div className="px-3 py-2 bg-white border border-[#FECACA] rounded-md text-xs flex items-center gap-2 min-w-0">
+                    <Mic
+                      className="w-3.5 h-3.5 text-[#DC2626] shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span className="text-[#6B7280] shrink-0">認識中:</span>
+                    <span className="text-[#111827] truncate">
+                      {streamInterimText ||
+                        'マイクに向かって話すと自動で CeVIO AI 合成 → 外部出力へ送出します...'}
+                    </span>
+                  </div>
+                )}
+
+                {streamError && (
+                  <p
+                    role="alert"
+                    className="text-xs text-[#DC2626] flex items-center gap-1.5"
+                  >
+                    <AlertCircle
+                      className="w-3.5 h-3.5 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>{streamError}</span>
+                  </p>
+                )}
+
+                {streamLogs.length > 0 && (
+                  <div className="max-h-36 overflow-y-auto divide-y divide-[#F3F4F6] bg-white border border-[#E5E7EB] rounded-md text-xs">
+                    {streamLogs.map((item) => (
+                      <div
+                        key={item.id}
+                        className="px-3 py-1.5 flex items-center justify-between gap-3"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="font-mono text-[11px] tabular-nums text-[#9CA3AF] shrink-0">
+                            {item.createdAt}
+                          </span>
+                          <span
+                            className="text-[#111827] truncate"
+                            title={item.text}
+                          >
+                            {item.text}
+                          </span>
+                          {item.errorMessage && (
+                            <span className="text-[11px] text-[#DC2626] truncate">
+                              ({item.errorMessage})
+                            </span>
+                          )}
+                        </div>
+                        <span className="shrink-0 text-[11px] font-medium whitespace-nowrap">
+                          {item.status === 'queued' && (
+                            <span className="text-[#6B7280]">待機中</span>
+                          )}
+                          {item.status === 'synthesizing' && (
+                            <span className="inline-flex items-center gap-1 text-[#0F8A5F]">
+                              <Loader2
+                                className="w-3 h-3 animate-spin"
+                                aria-hidden="true"
+                              />
+                              <span>CeVIO合成中</span>
+                            </span>
+                          )}
+                          {item.status === 'playing' && (
+                            <span className="inline-flex items-center gap-1 text-[#DC2626]">
+                              <Volume2 className="w-3 h-3" aria-hidden="true" />
+                              <span>外部出力中</span>
+                            </span>
+                          )}
+                          {item.status === 'done' && (
+                            <span className="text-[#16A34A]">出力完了</span>
+                          )}
+                          {item.status === 'error' && (
+                            <span className="text-[#DC2626]">エラー</span>
+                          )}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Primary Action Bar */}
           <div className="pt-4 border-t border-[#E5E7EB] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="text-xs text-[#6B7280] space-y-0.5">
@@ -1803,6 +3114,36 @@ export function ExternalTtsWorkspace({
                   className="px-4 py-2.5 text-sm font-medium text-[#374151] bg-white border border-[#D1D5DB] rounded-lg hover:bg-[#F9FAFB] transition-colors whitespace-nowrap"
                 >
                   中止
+                </button>
+              )}
+
+              {isStreaming ? (
+                <button
+                  type="button"
+                  onClick={() => void handleToggleStreaming()}
+                  className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-[#DC2626] hover:bg-[#B91C1C] rounded-lg transition-colors whitespace-nowrap min-w-[120px]"
+                >
+                  <span
+                    className="w-2 h-2 rounded-full bg-white animate-pulse"
+                    aria-hidden="true"
+                  />
+                  <Square className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                  <span>配信停止</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleToggleStreaming()}
+                  disabled={!canStartStream}
+                  title={
+                    canStartStream
+                      ? 'マイク音声を低負荷で文字起こしし、CeVIO AI で合成した音声を外部出力デバイスへ送出します'
+                      : 'CeVIO AI へ接続すると配信を開始できます'
+                  }
+                  className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-[#DC2626] bg-white border border-[#DC2626] hover:bg-[#FEF2F2] disabled:text-[#9CA3AF] disabled:border-[#D1D5DB] disabled:bg-[#F9FAFB] disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap min-w-[112px]"
+                >
+                  <Radio className="w-4 h-4" aria-hidden="true" />
+                  <span>配信</span>
                 </button>
               )}
 
