@@ -12,12 +12,12 @@
     "speed": 53,
     "tone": 55,
     "toneScale": 56,
-    "alpha": 45,
-    "volume": 50,
-    "styleValue": 100
+    "alpha": 44,
+    "volume": 55,
+    "styleValue": 5
   },
   "priorityCasts": [
-    { "cast": "小春六花", "style": "普通" },
+    { "cast": "小春六花", "style": "落ち着き" },
     { "cast": "さとうささら", "style": "普通" },
     { "cast": "夏色花梨", "style": "普通" },
     { "cast": "花隈千冬", "style": "普通" },
